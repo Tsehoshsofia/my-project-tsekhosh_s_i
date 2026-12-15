@@ -97,9 +97,9 @@ tw-story[tags~="sit9"] { background-image: url("запись_доктор.jpeg")
 tw-story[tags~="sit10"] { background-image: url("бокс.jpeg") !important; }
 
 tw-story[tags~="sit11"] { background-image: url("iphone.jpeg") !important; }
-tw-story[tags~="sit12"] { background-image: url("фото наушники.jpeg") !important; }
+tw-story[tags~="sit12"] { background-image: url("наушники.jpeg") !important; }
 tw-story[tags~="sit13"] { background-image: url("пароль_вред.jpeg") !important; }
-tw-story[tags~="sit14"] { background-image: url("удаление_товара.jpeg") !important; }
+tw-story[tags~="sit14"] { background-image: url("наушники.jpeg") !important; }
 tw-story[tags~="sit15"] { background-image: url("администратор.jpeg") !important; }
 tw-story[tags~="sit16"] { background-image: url("каталог.jpeg") !important; }
 tw-story[tags~="sit_final"] { background-image: url("пароль_вред.jpeg") !important; }
@@ -1286,13 +1286,13 @@ else:
 
 <tw-passagedata pid="270" name="Списки: Ситуация 12" tags="l3 sit sit12" position="900,5400" size="100,100">
 <h2>Ситуация 12. Клиент выбрал первый товар, а получил второй</h2>
-<video controls autoplay loop muted style="width: 100%; max-height: 350px; object-fit: cover; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.2);">
-    <source src="https://tsehoshsofia.github.io/my-project-tsekhosh_s_i/удаление_товара.mp4" type="video/mp4">
+<video controls autoplay loop muted playsinline preload="metadata" style="width: 100%; max-height: 350px; object-fit: cover; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.2);">
+    <source src="https://tsehoshsofia.github.io/my-project-tsekhosh_s_i/наушники.mp4" type="video/mp4">
 </video>
 В приложении товары показаны с номерами: 1 - Ноутбук, 2 - Смартфон, 3 - Наушники. Клиент выбирает 1, но получает смартфон. Он оформляет заказ, ждёт доставку, а затем обнаруживает ошибку. Поддержка тратит время, клиент теряет доверие, магазин несёт расходы на отмену и возврат.<br><br>
-<code>products = ['Ноутбук', 'Смартфон', 'Наушники']
+<code>products = &#91;'Ноутбук', 'Смартфон', 'Наушники'&#93;
 choice = int(input('Выберите номер товара: '))
-print('Вы выбрали:', products[choice])</code><br><br>
+print('Вы выбрали:', products&#91;choice&#93;)</code><br><br>
 [[Перейти к вопросу->Списки: Задание 12]]
 </tw-passagedata>
 
