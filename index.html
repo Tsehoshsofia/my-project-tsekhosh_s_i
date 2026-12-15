@@ -100,7 +100,7 @@ tw-story[tags~="sit11"] { background-image: url("iphone.jpeg") !important; }
 tw-story[tags~="sit12"] { background-image: url("фото наушники.jpeg") !important; }
 tw-story[tags~="sit13"] { background-image: url("пароль_вред.jpeg") !important; }
 tw-story[tags~="sit14"] { background-image: url("удаление_товара.jpeg") !important; }
-tw-story[tags~="sit15"] { background-image: url("расписание.jpeg") !important; }
+tw-story[tags~="sit15"] { background-image: url("администратор.jpeg") !important; }
 tw-story[tags~="sit16"] { background-image: url("каталог.jpeg") !important; }
 tw-story[tags~="sit_final"] { background-image: url("финал_инцидент.jpeg") !important; }
 
@@ -1488,10 +1488,13 @@ cart = [item for item in cart if item['id'] != 3]</code><br><br>
 
 <tw-passagedata pid="300" name="Списки: Ситуация 15" tags="l3 sit sit15" position="900,6300" size="100,100">
 <h2>Ситуация 15. Администратор очистил расписание вместо одной записи</h2>
+<video controls autoplay loop muted style="width: 100%; max-height: 350px; object-fit: cover; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 4px 10px rgba(0,0,0,0.2);">
+    <source src="https://tsehoshsofia.github.io/my-project-tsekhosh_s_i/администратор_удалила_записи.mp4" type="video/mp4">
+</video>
 Администратор салона хочет отменить одну запись клиента, но случайно нажимает «Очистить расписание». Все записи на день исчезают. Клиенты приходят, а персонал не знает, кого ждать. Салон теряет деньги, доверие и получает жалобы.<br><br>
-<code>schedule = ['10:00 - Анна', '12:00 - Мария', '14:00 - Ольга']
-schedule.clear()
-print(schedule)</code><br><br>
+<code>appointments = ['Анна', 'Петр', 'Мария', 'Олег']
+appointments.clear()
+print(appointments)</code><br><br>
 [[Перейти к вопросу->Списки: Задание 15]]
 </tw-passagedata>
 
