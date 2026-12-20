@@ -709,20 +709,19 @@ tw-passage[tags~="l1"] tw-link:hover {
 (function() {
     'use strict';
 
-    if (window.__aqdLoadedV6) return;
-    window.__aqdLoadedV6 = true;
+    if (window.__aqdLoadedV7) return;
+    window.__aqdLoadedV7 = true;
 
-    const STORAGE_KEY = 'prog_quest_telemetry_v6';
-    const THEME_KEY = 'prog_aqd_theme_v6';
-    ['prog_quest_telemetry_v1', 'prog_quest_telemetry_v2', 'prog_quest_telemetry_v3', 'prog_quest_telemetry_v4', 'prog_quest_telemetry_v5']
+    const STORAGE_KEY = 'prog_quest_telemetry_v7';
+    const THEME_KEY = 'prog_aqd_theme_v7';
+
+    ['prog_quest_telemetry_v1','prog_quest_telemetry_v2','prog_quest_telemetry_v3',
+     'prog_quest_telemetry_v4','prog_quest_telemetry_v5','prog_quest_telemetry_v6']
         .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
 
     let TOTAL_QUESTIONS = 16;
 
-    const defaultAnalytics = () => ({
-        byErrorPassage: {},
-        byQuestion: {}
-    });
+    const defaultAnalytics = () => ({ byErrorPassage: {}, byQuestion: {} });
 
     const defaultStats = () => ({
         totalTimeSeconds: 0,
@@ -748,9 +747,13 @@ tw-passage[tags~="l1"] tw-link:hover {
     let pauseStartedAt = 0;
     let uiCreated = false;
     let recordTimer = null;
+    let mainInterval = null;
+    let observer = null;
     let lastWasStart = false;
     let lastDomSignature = '';
     let pendingNav = null;
+    let isResetting = false;
+    let isInitialRecord = true;
 
     function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
     function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
@@ -776,10 +779,12 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         }
         stats.sessions = (stats.sessions || 0) + 1;
+        if (!stats.runs) stats.runs = 1;
         saveStats();
     }
 
     function saveStats() {
+        if (isResetting) return;
         safeSet(STORAGE_KEY, JSON.stringify(stats));
     }
 
@@ -792,6 +797,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         stats.passages = [];
         stats.errors = [];
         stats.completed = false;
+        stats.analytics = defaultAnalytics();
         stats.runs = (stats.runs || 1) + 1;
         currentPassageName = null;
         lastQuestionPassage = null;
@@ -800,7 +806,13 @@ tw-passage[tags~="l1"] tw-link:hover {
     }
 
     function archiveAndStartNewRun() {
-        if (stats.completed) {
+        const hasProgress = (stats.correct || 0) > 0 ||
+                            (stats.wrong || 0) > 0 ||
+                            (stats.questionAttempts || 0) > 0 ||
+                            (stats.errors || []).length > 0 ||
+                            (stats.uniqueQuestions || []).length > 0;
+
+        if (hasProgress) {
             stats.history.unshift({
                 date: new Date().toLocaleString('ru-RU'),
                 time: Math.round(stats.totalTimeSeconds || 0),
@@ -813,7 +825,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         resetCurrentRun();
     }
 
-    // ---------- Clean text & links ----------
+    // ---------- Text & link parsing ----------
     function normalizeText(t) {
         return (t || '')
             .replace(/<video[\s\S]*?<\/video>/gi, ' ')
@@ -925,7 +937,9 @@ tw-passage[tags~="l1"] tw-link:hover {
         let name = '';
 
         if (pendingNav && pendingNav.ts && (Date.now() - pendingNav.ts < 6000)) {
-            if (signature !== lastDomSignature) {
+            if (pendingNav.undo) {
+                // ищем по DOM
+            } else if (signature !== lastDomSignature) {
                 if (pendingNav.target) name = pendingNav.target;
             } else {
                 return null;
@@ -1185,6 +1199,7 @@ tw-passage[tags~="l1"] tw-link:hover {
     }
 
     function closeCurrentPassage() {
+        if (isResetting) return;
         if (!currentStart || isPaused) return;
         const elapsed = Math.max(0, (Date.now() - currentStart) / 1000);
         stats.totalTimeSeconds = (stats.totalTimeSeconds || 0) + elapsed;
@@ -1203,6 +1218,8 @@ tw-passage[tags~="l1"] tw-link:hover {
     }
 
     function recordPassage() {
+        if (isResetting) return;
+
         const info = resolveCurrentPassage();
         if (!info) return;
 
@@ -1215,11 +1232,21 @@ tw-passage[tags~="l1"] tw-link:hover {
         const navCtx = pendingNav;
         pendingNav = null;
 
-        updateFabPosition(info.isStart);
-
-        if (lastWasStart && !info.isStart && stats.completed) {
+        // Возврат на стартовый экран "Пользователь" из игры -> сбрасываем текущую попытку
+        if (info.isStart && !isInitialRecord && prevPassage && prevPassage !== info.name) {
+            closeCurrentPassage();
             archiveAndStartNewRun();
             saveStats();
+            currentPassageName = null;
+        }
+
+        // Уход со стартового экрана в новую попытку (если на старте остался старый прогресс)
+        if (lastWasStart && !info.isStart) {
+            const hasLeftover = (stats.questionAttempts || 0) > 0 || (stats.correct || 0) > 0 || (stats.wrong || 0) > 0;
+            if (stats.completed || hasLeftover) {
+                archiveAndStartNewRun();
+                saveStats();
+            }
         }
 
         closeCurrentPassage();
@@ -1284,16 +1311,18 @@ tw-passage[tags~="l1"] tw-link:hover {
         if (!info.isFinal) currentStart = Date.now();
         else currentStart = null;
 
+        isInitialRecord = false;
         saveStats();
         refreshIfOpen();
 
-        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v6')) {
-            safeSessionSet('prog_aqd_auto_opened_v6', '1');
+        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v7')) {
+            safeSessionSet('prog_aqd_auto_opened_v7', '1');
             setTimeout(openDashboard, 450);
         }
     }
 
     function scheduleRecord(delay) {
+        if (isResetting) return;
         if (recordTimer) clearTimeout(recordTimer);
         recordTimer = setTimeout(() => {
             recordPassage();
@@ -1570,9 +1599,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 color: var(--red) !important;
             }
 
-            .aqd-body {
-                padding: 18px 24px 22px !important;
-            }
+            .aqd-body { padding: 18px 24px 22px !important; }
 
             .aqd-kpi-grid {
                 display: grid !important;
@@ -1687,8 +1714,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 align-items: center !important;
                 gap: 7px !important;
             }
-
-            /* Без внутреннего скролла: вся форма прокручивается целиком */
             .aqd-scroll {
                 max-height: none !important;
                 overflow-y: visible !important;
@@ -2160,6 +2185,46 @@ tw-passage[tags~="l1"] tw-link:hover {
         ].join('\n');
     }
 
+    function performFullReset() {
+        isResetting = true;
+
+        if (recordTimer) clearTimeout(recordTimer);
+        if (mainInterval) clearInterval(mainInterval);
+        if (observer) {
+            try { observer.disconnect(); } catch (e) {}
+        }
+
+        const keysToRemove = [
+            'prog_quest_telemetry_v1','prog_quest_telemetry_v2','prog_quest_telemetry_v3',
+            'prog_quest_telemetry_v4','prog_quest_telemetry_v5','prog_quest_telemetry_v6',
+            'prog_quest_telemetry_v7'
+        ];
+        keysToRemove.forEach(k => safeRemove(k));
+
+        try {
+            safeSessionSet('prog_aqd_auto_opened_v7', '');
+        } catch (e) {}
+
+        stats = defaultStats();
+        currentPassageName = null;
+        lastQuestionPassage = null;
+        currentStart = null;
+        isPaused = false;
+        lastWasStart = false;
+        lastDomSignature = '';
+        pendingNav = null;
+
+        updateDashboardUI();
+
+        setTimeout(() => {
+            try {
+                location.reload();
+            } catch (e) {
+                try { location.href = location.href.split('#')[0]; } catch (e2) {}
+            }
+        }, 60);
+    }
+
     function updateDashboardUI() {
         const el = document.getElementById('aqd-content');
         if (!el) return;
@@ -2324,11 +2389,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                     </div>
                 `;
                 document.getElementById('aqd-reset-no').onclick = () => updateDashboardUI();
-                document.getElementById('aqd-reset-yes').onclick = () => {
-                    safeRemove(STORAGE_KEY);
-                    safeSessionSet('prog_aqd_auto_opened_v6', '');
-                    location.reload();
-                };
+                document.getElementById('aqd-reset-yes').onclick = () => performFullReset();
             };
         }
     }
@@ -2391,7 +2452,10 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         });
 
-        const observer = new MutationObserver(() => scheduleRecord(120));
+        observer = new MutationObserver(() => {
+            if (isResetting) return;
+            scheduleRecord(120);
+        });
         observer.observe(document.body, {
             childList: true,
             subtree: true,
@@ -2400,7 +2464,8 @@ tw-passage[tags~="l1"] tw-link:hover {
             attributeFilter: ['tags', 'name', 'class']
         });
 
-        setInterval(() => {
+        mainInterval = setInterval(() => {
+            if (isResetting) return;
             recordPassage();
             cleanErrorLinks();
             const o = document.getElementById('aqd-overlay');
@@ -2408,11 +2473,20 @@ tw-passage[tags~="l1"] tw-link:hover {
         }, 500);
 
         window.addEventListener('beforeunload', () => {
+            if (isResetting) return;
             if (!isPaused) closeCurrentPassage();
         });
 
-        setTimeout(() => { recordPassage(); cleanErrorLinks(); }, 250);
-        setTimeout(() => { recordPassage(); cleanErrorLinks(); }, 800);
+        setTimeout(() => {
+            if (isResetting) return;
+            recordPassage();
+            cleanErrorLinks();
+        }, 250);
+        setTimeout(() => {
+            if (isResetting) return;
+            recordPassage();
+            cleanErrorLinks();
+        }, 800);
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
