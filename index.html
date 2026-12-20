@@ -709,11 +709,11 @@ tw-passage[tags~="l1"] tw-link:hover {
 (function() {
     'use strict';
 
-    if (window.__aqdLoadedV3) return;
-    window.__aqdLoadedV3 = true;
+    if (window.__aqdLoadedV4) return;
+    window.__aqdLoadedV4 = true;
 
-    const STORAGE_KEY = 'prog_quest_telemetry_v3';
-    const THEME_KEY = 'prog_aqd_theme_v3';
+    const STORAGE_KEY = 'prog_quest_telemetry_v4';
+    const THEME_KEY = 'prog_aqd_theme_v4';
     let TOTAL_QUESTIONS = 16;
 
     const defaultAnalytics = () => ({
@@ -746,6 +746,7 @@ tw-passage[tags~="l1"] tw-link:hover {
     let uiCreated = false;
     let recordTimer = null;
     let lastWasStart = false;
+    let pendingClick = null;
 
     // ---------- Safe storage ----------
     function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
@@ -793,7 +794,6 @@ tw-passage[tags~="l1"] tw-link:hover {
         lastQuestionPassage = null;
         currentStart = null;
         isPaused = false;
-        // Важно: stats.analytics НЕ сбрасываем, чтобы копить динамику частых ошибок
     }
 
     function archiveAndStartNewRun() {
@@ -824,20 +824,8 @@ tw-passage[tags~="l1"] tw-link:hover {
             .trim();
     }
 
-    function escapeRegExp(s) {
-        return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-
-    function findLinkTextToTarget(rawText, targetName) {
-        if (!rawText || !targetName) return '';
-        const esc = escapeRegExp(targetName);
-        const re1 = new RegExp('\\[\\[([^\\]]+?)\\s*->\\s*' + esc + '\\]\\]', 'i');
-        let m = rawText.match(re1);
-        if (m) return m[1].replace(/<[^>]+>/g, '').trim();
-        const re2 = new RegExp('\\(link-goto:\\s*"([^"]+)"\\s*,\\s*"' + esc + '"\\s*\\)', 'i');
-        m = rawText.match(re2);
-        if (m) return m[1].trim();
-        return '';
+    function cleanPassageTitle(name) {
+        return (name || '').replace(/^Списки:\s*/i, '').trim() || name;
     }
 
     function extractAllLinks(rawText) {
@@ -858,10 +846,6 @@ tw-passage[tags~="l1"] tw-link:hover {
         return links;
     }
 
-    function cleanPassageTitle(name) {
-        return (name || '').replace(/^Списки:\s*/i, '').trim() || name;
-    }
-
     function buildPassageMap() {
         passageMap = {};
         let qCount = 0;
@@ -871,23 +855,160 @@ tw-passage[tags~="l1"] tw-link:hover {
             const tags = (el.getAttribute('tags') || '').split(/\s+/).filter(Boolean);
             const rawText = el.textContent || '';
             const clean = normalizeText(rawText);
-            passageMap[name] = { name, tags, rawText, cleanText: clean };
+            const links = extractAllLinks(rawText);
+            passageMap[name] = { name, tags, rawText, cleanText: clean, links };
             if (tags.includes('l2')) qCount++;
         });
         if (qCount > 0) TOTAL_QUESTIONS = qCount;
     }
 
-    function extractErrorContext(sourceName, errorPassageName) {
+    function resolveTargetFromClick(pending, domText, domTags) {
+        if (!pending || !pending.passage) return '';
+        const src = passageMap[pending.passage];
+        if (!src || !src.links || !src.links.length) return '';
+
+        const candidates = src.links.filter(l => {
+            const normL = normalizeText(l.label);
+            return normL === normalizeText(pending.label);
+        });
+
+        if (candidates.length === 1) return candidates[0].target;
+
+        if (candidates.length > 1) {
+            // Уточняем по тегам/DOM-признакам
+            for (const c of candidates) {
+                const p = passageMap[c.target];
+                if (!p) continue;
+                if (domTags.includes('l4') && p.tags.includes('l4')) return c.target;
+                if (domTags.includes('l3') && p.tags.includes('l3')) return c.target;
+                if (domTags.includes('l15') && p.tags.includes('l15')) return c.target;
+                if (domTags.includes('l2') && p.tags.includes('l2')) return c.target;
+                if (domTags.includes('sit') && p.tags.includes('sit')) return c.target;
+            }
+            return candidates[0].target;
+        }
+        return '';
+    }
+
+    function resolveCurrentPassage() {
+        const passageEl = document.querySelector('tw-passage');
+        const storyEl = document.querySelector('tw-story');
+        const el = passageEl || storyEl;
+        if (!el) return null;
+
+        const domText = normalizeText(el.innerText || el.textContent || '');
+        const domTags = ((passageEl && passageEl.getAttribute('tags')) || '') + ' ' +
+                        ((storyEl && storyEl.getAttribute('tags')) || '');
+        const tagsFromDom = domTags.split(/\s+/).filter(Boolean);
+
+        // Собираем тексты ссылок из DOM (оригинальные, до очистки)
+        const domLinkLabels = [];
+        el.querySelectorAll('tw-link, a').forEach(a => {
+            const orig = a.getAttribute('data-aqd-orig-text');
+            if (orig) domLinkLabels.push(normalizeText(orig));
+            domLinkLabels.push(normalizeText(a.textContent || ''));
+        });
+
+        let name = '';
+
+        // 1. Из клика пользователя (самый надёжный способ)
+        if (pendingClick) {
+            const fromClick = resolveTargetFromClick(pendingClick, domText, tagsFromDom);
+            if (fromClick) name = fromClick;
+        }
+
+        // 2. window.State.passage, если доступно
+        if (!name) {
+            try {
+                if (window.State && typeof window.State.passage === 'string' && window.State.passage) {
+                    name = window.State.passage;
+                }
+            } catch (e) {}
+        }
+
+        // 3. Атрибут name
+        if (!name && passageEl) {
+            name = passageEl.getAttribute('name') || '';
+        }
+
+        // 4. Сопоставление по ссылкам и тексту
+        if (!name) {
+            const candidates = Object.values(passageMap);
+            let best = null;
+            let bestScore = 0;
+            candidates.forEach(p => {
+                let score = 0;
+                // Совпадение ссылок
+                if (p.links && p.links.length && domLinkLabels.length) {
+                    let overlap = 0;
+                    p.links.forEach(pl => {
+                        const nl = normalizeText(pl.label);
+                        if (domLinkLabels.includes(nl)) overlap++;
+                    });
+                    score += overlap * 500;
+                }
+                // Совпадение тегов
+                if (tagsFromDom.length) {
+                    let tagOverlap = 0;
+                    p.tags.forEach(t => { if (tagsFromDom.includes(t)) tagOverlap++; });
+                    score += tagOverlap * 50;
+                }
+                // Совпадение текста
+                if (p.cleanText && domText) {
+                    if (p.cleanText === domText) score += 1000;
+                    else if (domText.includes(p.cleanText) && p.cleanText.length > 10) score += p.cleanText.length;
+                    else if (p.cleanText.includes(domText) && domText.length > 10) score += domText.length;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = p;
+                }
+            });
+            if (best && bestScore >= 50) name = best.name;
+        }
+
+        // 5. Заголовок / фолбэк
+        if (!name) {
+            const hEl = el.querySelector('h1, h2, h3');
+            const h = hEl ? (hEl.innerText || '').trim() : '';
+            name = h || domText.slice(0, 50) || 'Экран';
+        }
+
+        const mapped = passageMap[name];
+        const tags = mapped ? mapped.tags.slice() : tagsFromDom;
+        if (!tags.length && tagsFromDom.length) tags.push(...tagsFromDom);
+
+        const hasSuccessClass = !!el.querySelector('.success-word');
+        const hasErrorClass = !!el.querySelector('.error-word');
+        const hasSuccessText = /^Верно\b/i.test(domText) && !/Не\s*верно/i.test(domText);
+        const hasErrorText = /^Не\s*верно\b/i.test(domText);
+
+        const isSituation = tags.includes('sit');
+        const hasSuccess = (hasSuccessClass || hasSuccessText || (tags.includes('l3') && !isSituation));
+        const hasError = hasErrorClass || hasErrorText || tags.includes('l4');
+
+        const isExplanation = tags.includes('l15');
+        const isQuestion = tags.includes('l2');
+        const isStart = tags.includes('l1') || name === 'Пользователь';
+        const isFinal = tags.includes('sit_final') ||
+                        /Финал|Напутствие|Квест завершён/i.test(name + ' ' + domText);
+
+        return { name, tags, domText, hasSuccess, hasError, isExplanation, isQuestion, isSituation, isStart, isFinal };
+    }
+
+    function extractErrorContext(sourceName, errorPassageName, overrideChosenLabel) {
         let qName = sourceName;
         let src = passageMap[qName];
 
-        // Если предыдущий экран не вопрос (например, вернулись/перешли иначе), ищем вопрос, который ссылается на ошибку
+        // Если исходник не вопрос — ищем вопрос, который ведёт на этот экран ошибки
         if (!src || !src.tags.includes('l2')) {
             const candidates = Object.values(passageMap).filter(p => p.tags.includes('l2'));
             for (const c of candidates) {
-                if (findLinkTextToTarget(c.rawText, errorPassageName)) {
+                const hit = (c.links || []).find(l => l.target === errorPassageName);
+                if (hit) {
                     qName = c.name;
                     src = c;
+                    if (!overrideChosenLabel) overrideChosenLabel = hit.label;
                     break;
                 }
             }
@@ -898,19 +1019,21 @@ tw-passage[tags~="l1"] tw-link:hover {
                 questionPassage: qName || '',
                 questionTitle: cleanPassageTitle(qName || errorPassageName),
                 questionText: '',
-                chosenAnswer: '',
+                chosenAnswer: overrideChosenLabel || '',
                 correctAnswers: [],
                 recommendation: ''
             };
         }
 
-        const raw = src.rawText || '';
-        const chosenAnswer = findLinkTextToTarget(raw, errorPassageName);
-        const links = extractAllLinks(raw);
+        let chosenAnswer = overrideChosenLabel || '';
+        if (!chosenAnswer) {
+            const hit = (src.links || []).find(l => l.target === errorPassageName);
+            if (hit) chosenAnswer = hit.label;
+        }
 
         const correctAnswers = [];
         let firstCorrectTarget = '';
-        links.forEach(l => {
+        (src.links || []).forEach(l => {
             const p = passageMap[l.target];
             if (p && p.tags.includes('l3') && !p.tags.includes('sit')) {
                 if (!correctAnswers.includes(l.label)) correctAnswers.push(l.label);
@@ -918,12 +1041,11 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         });
 
-        // Пояснение берём из перехода с экрана ошибки (l4 -> l15)
+        // Пояснение берём из конкретного l4 -> l15
         let recommendation = '';
         const errP = passageMap[errorPassageName];
-        if (errP) {
-            const errLinks = extractAllLinks(errP.rawText || '');
-            const expLink = errLinks.find(l => {
+        if (errP && errP.links && errP.links.length) {
+            const expLink = errP.links.find(l => {
                 const p = passageMap[l.target];
                 return p && p.tags.includes('l15');
             });
@@ -932,7 +1054,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         }
         if (!recommendation && firstCorrectTarget && passageMap[firstCorrectTarget]) {
-            const cLinks = extractAllLinks(passageMap[firstCorrectTarget].rawText || '');
+            const cLinks = passageMap[firstCorrectTarget].links || [];
             const expLink = cLinks.find(l => {
                 const p = passageMap[l.target];
                 return p && p.tags.includes('l15');
@@ -952,12 +1074,11 @@ tw-passage[tags~="l1"] tw-link:hover {
         };
     }
 
-    function recordAnalyticsForError(errorPassageName, sourceName) {
+    function recordAnalyticsForError(errorPassageName, sourceName, overrideChosenLabel) {
         if (!stats.analytics) stats.analytics = defaultAnalytics();
-        const ctx = extractErrorContext(sourceName, errorPassageName);
+        const ctx = extractErrorContext(sourceName, errorPassageName, overrideChosenLabel);
         const now = Date.now();
 
-        // 1. По конкретному пассажу ошибки
         const keyErr = errorPassageName;
         if (!stats.analytics.byErrorPassage[keyErr]) {
             stats.analytics.byErrorPassage[keyErr] = {
@@ -979,7 +1100,6 @@ tw-passage[tags~="l1"] tw-link:hover {
         if ((!ep.correctAnswers || !ep.correctAnswers.length) && ctx.correctAnswers.length) ep.correctAnswers = ctx.correctAnswers;
         if (!ep.recommendation && ctx.recommendation) ep.recommendation = ctx.recommendation;
 
-        // 2. По вопросу
         const qKey = ctx.questionPassage || 'Неизвестное задание';
         if (!stats.analytics.byQuestion[qKey]) {
             stats.analytics.byQuestion[qKey] = {
@@ -1000,78 +1120,15 @@ tw-passage[tags~="l1"] tw-link:hover {
         if (!qa.recommendation && ctx.recommendation) qa.recommendation = ctx.recommendation;
     }
 
-    function resolveCurrentPassage() {
-        const passageEl = document.querySelector('tw-passage');
-        const storyEl = document.querySelector('tw-story');
-        const el = passageEl || storyEl;
-        if (!el) return null;
-
-        const domText = normalizeText(el.innerText || el.textContent || '');
-        const domTags = ((passageEl && passageEl.getAttribute('tags')) || '') + ' ' +
-                        ((storyEl && storyEl.getAttribute('tags')) || '');
-        const tagsFromDom = domTags.split(/\s+/).filter(Boolean);
-
-        let name = '';
-        try {
-            if (window.State && typeof window.State.passage === 'string' && window.State.passage) {
-                name = window.State.passage;
-            }
-        } catch (e) {}
-
-        if (!name && passageEl) name = passageEl.getAttribute('name') || '';
-
-        if (!name) {
-            const candidates = Object.values(passageMap);
-            let best = null;
-            let bestScore = 0;
-            candidates.forEach(p => {
-                if (!p.cleanText) return;
-                const sample = p.cleanText.slice(0, 35);
-                if (!sample) return;
-                if (domText.includes(sample)) {
-                    const score = sample.length;
-                    if (score > bestScore) { bestScore = score; best = p; }
-                } else if (domText && p.cleanText.includes(domText.slice(0, 35))) {
-                    const score = domText.length;
-                    if (score > bestScore) { bestScore = score; best = p; }
-                }
-            });
-            if (best) name = best.name;
-        }
-
-        if (!name) {
-            const hEl = el.querySelector('h1, h2, h3');
-            const h = hEl ? (hEl.innerText || '').trim() : '';
-            name = h || domText.slice(0, 50) || 'Экран';
-        }
-
-        const mapped = passageMap[name];
-        const tags = mapped ? mapped.tags.slice() : tagsFromDom;
-        if (!tags.length && tagsFromDom.length) tags.push(...tagsFromDom);
-
-        const hasSuccessClass = !!el.querySelector('.success-word');
-        const hasErrorClass = !!el.querySelector('.error-word');
-        const hasSuccessText = /^Верно\b/i.test(domText) && !/Не\s*верно/i.test(domText);
-        const hasErrorText = /^Не\s*верно\b/i.test(domText);
-
-        const hasSuccess = hasSuccessClass || hasSuccessText;
-        const hasError = hasErrorClass || hasErrorText || tags.includes('l4');
-
-        const isExplanation = tags.includes('l15');
-        const isQuestion = tags.includes('l2');
-        const isStart = tags.includes('l1') || name === 'Пользователь';
-        const isFinal = tags.includes('sit_final') ||
-                        /Финал|Напутствие|Квест завершён/i.test(name + ' ' + domText);
-
-        return { name, tags, domText, hasSuccess, hasError, isExplanation, isQuestion, isStart, isFinal };
-    }
-
     function cleanErrorLinks() {
         const links = document.querySelectorAll('tw-link, tw-link.visited');
         for (let i = 0; i < links.length; i++) {
             const link = links[i];
+            if (link.getAttribute('data-aqd-orig-text') === null) {
+                link.setAttribute('data-aqd-orig-text', (link.textContent || '').trim());
+            }
             if (link.getAttribute('data-clean-done') === '1') continue;
-            const txt = (link.textContent || '').trim();
+            const txt = (link.getAttribute('data-aqd-orig-text') || link.textContent || '').trim();
             const m = txt.match(/^(Пояснение\s+не\s*верного\s+ответа)\s+[0-9A-Za-zА-Яа-яЁё\-]+$/i);
             if (m) {
                 link.textContent = m[1];
@@ -1121,7 +1178,9 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         if (info.name === currentPassageName) return;
 
-        const previousPassageName = currentPassageName;
+        const prevPassage = currentPassageName;
+        const clickInfo = pendingClick;
+        pendingClick = null;
 
         if (lastWasStart && !info.isStart && stats.completed) {
             archiveAndStartNewRun();
@@ -1131,6 +1190,10 @@ tw-passage[tags~="l1"] tw-link:hover {
         closeCurrentPassage();
         currentPassageName = info.name;
         lastWasStart = info.isStart;
+
+        if (info.isStart) {
+            lastQuestionPassage = null;
+        }
 
         if (info.isQuestion) {
             lastQuestionPassage = info.name;
@@ -1142,11 +1205,14 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         if (info.hasError) {
             stats.wrong = (stats.wrong || 0) + 1;
-            const sourceName = (previousPassageName && passageMap[previousPassageName] && passageMap[previousPassageName].tags.includes('l2'))
-                ? previousPassageName
-                : lastQuestionPassage;
 
-            const ctx = extractErrorContext(sourceName, info.name);
+            const sourceName = (clickInfo && clickInfo.questionPassage && passageMap[clickInfo.questionPassage] && passageMap[clickInfo.questionPassage].tags.includes('l2'))
+                ? clickInfo.questionPassage
+                : ((prevPassage && passageMap[prevPassage] && passageMap[prevPassage].tags.includes('l2')) ? prevPassage : lastQuestionPassage);
+
+            const chosenLabel = (clickInfo && clickInfo.label) ? clickInfo.label : '';
+            const ctx = extractErrorContext(sourceName, info.name, chosenLabel);
+
             stats.errors.push({
                 passage: info.name,
                 questionPassage: ctx.questionPassage,
@@ -1156,8 +1222,8 @@ tw-passage[tags~="l1"] tw-link:hover {
             });
             if (stats.errors.length > 100) stats.errors = stats.errors.slice(-100);
 
-            recordAnalyticsForError(info.name, sourceName);
-        } else if (info.hasSuccess && !info.tags.includes('sit')) {
+            recordAnalyticsForError(info.name, sourceName, chosenLabel);
+        } else if (info.hasSuccess && !info.isSituation) {
             stats.correct = (stats.correct || 0) + 1;
         }
 
@@ -1170,7 +1236,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             timestamp: Date.now(),
             duration: 0,
             status: info.hasError ? 'error' :
-                    (info.hasSuccess && !info.tags.includes('sit')) ? 'correct' :
+                    (info.hasSuccess && !info.isSituation) ? 'correct' :
                     info.isQuestion ? 'question' :
                     info.isExplanation ? 'explain' : 'info'
         });
@@ -1182,8 +1248,8 @@ tw-passage[tags~="l1"] tw-link:hover {
         saveStats();
         refreshIfOpen();
 
-        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v3')) {
-            safeSessionSet('prog_aqd_auto_opened_v3', '1');
+        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v4')) {
+            safeSessionSet('prog_aqd_auto_opened_v4', '1');
             setTimeout(openDashboard, 450);
         }
     }
@@ -1198,14 +1264,14 @@ tw-passage[tags~="l1"] tw-link:hover {
 
     // ---------- SVG icons ----------
     const ICONS = {
-        chart: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"></path><path d="M7 16l4-6 4 3 5-8"></path></svg>',
-        close: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
-        clock: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
-        target: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>',
-        alert: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
-        check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>',
-        layers: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>',
-        download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>',
+        chart: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"></path><path d="M7 16l4-6 4 3 5-8"></path></svg>',
+        close: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
+        clock: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
+        target: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>',
+        alert: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
+        check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>',
+        layers: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>',
+        download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>',
         sun: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>',
         moon: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>'
     };
@@ -1232,7 +1298,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         applyTheme(cur === 'dark' ? 'light' : 'dark');
     }
 
-    // ---------- Styles with CSS variables ----------
+    // ---------- Styles ----------
     function injectStyles() {
         if (document.getElementById('aqd-styles')) return;
         const style = document.createElement('style');
@@ -1243,26 +1309,21 @@ tw-passage[tags~="l1"] tw-link:hover {
                 top: 18px !important;
                 right: 18px !important;
                 z-index: 2147483646 !important;
-                width: 52px !important;
-                height: 52px !important;
-                border-radius: 16px !important;
-                border: 1px solid rgba(56, 189, 248, 0.45) !important;
-                background:
-                    radial-gradient(circle at 20% 10%, rgba(0, 229, 255, 0.25), transparent 55%),
-                    radial-gradient(circle at 90% 90%, rgba(168, 85, 247, 0.3), transparent 55%),
-                    linear-gradient(145deg, #0B1222, #060913) !important;
+                width: 48px !important;
+                height: 48px !important;
+                border-radius: 12px !important;
+                border: 1px solid rgba(56, 189, 248, 0.4) !important;
+                background: linear-gradient(145deg, #0F172A, #090E1A) !important;
                 color: #38BDF8 !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
                 cursor: pointer !important;
-                box-shadow:
-                    0 10px 28px rgba(0, 0, 0, 0.6),
-                    0 0 18px rgba(56, 189, 248, 0.22),
-                    inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
-                transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease, bottom 0.25s ease !important;
+                box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45) !important;
+                transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, bottom 0.22s ease !important;
                 padding: 0 !important;
                 line-height: 1 !important;
+                font-family: "Inter", "Segoe UI", Arial, sans-serif !important;
             }
             .aqd-fab.aqd-fab-start {
                 top: auto !important;
@@ -1270,13 +1331,9 @@ tw-passage[tags~="l1"] tw-link:hover {
                 right: 18px !important;
             }
             .aqd-fab:hover {
-                transform: translateY(-2px) scale(1.03) !important;
-                border-color: rgba(0, 229, 255, 0.9) !important;
-                color: #7DD3FC !important;
-                box-shadow:
-                    0 14px 32px rgba(0, 0, 0, 0.7),
-                    0 0 24px rgba(168, 85, 247, 0.45),
-                    0 0 12px rgba(0, 229, 255, 0.4) !important;
+                transform: translateY(-2px) !important;
+                border-color: #38BDF8 !important;
+                box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6), 0 0 14px rgba(56, 189, 248, 0.3) !important;
             }
 
             .aqd-overlay {
@@ -1287,152 +1344,157 @@ tw-passage[tags~="l1"] tw-link:hover {
                 align-items: center !important;
                 justify-content: center !important;
                 padding: 20px !important;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif !important;
                 box-sizing: border-box !important;
-                /* DARK VARS */
-                --aqd-bg-overlay: rgba(2, 5, 12, 0.84);
-                --aqd-bg-panel: linear-gradient(180deg, #070C18 0%, #050812 100%);
-                --aqd-border: rgba(56, 189, 248, 0.22);
-                --aqd-text: #E2E8F0;
-                --aqd-text-strong: #F8FAFC;
-                --aqd-text-muted: #8A99B5;
-                --aqd-text-dim: #64748B;
-                --aqd-card-bg: rgba(12, 19, 36, 0.78);
-                --aqd-card-border: rgba(148, 163, 184, 0.16);
-                --aqd-section-bg: rgba(8, 13, 26, 0.78);
-                --aqd-inner-bg: rgba(15, 23, 42, 0.72);
-                --aqd-grid-line: rgba(148, 163, 184, 0.04);
-                --aqd-accent: #38BDF8;
-                --aqd-accent-glow: rgba(56, 189, 248, 0.45);
-                --aqd-green: #34D399;
-                --aqd-red: #FB7185;
-                --aqd-amber: #FBBF24;
-                --aqd-blue: #38BDF8;
-                --aqd-btn-bg: linear-gradient(180deg, rgba(19, 32, 59, 0.9), rgba(10, 18, 35, 0.9));
-                --aqd-btn-text: #BAE6FD;
-                --aqd-err-soft: rgba(239, 68, 68, 0.14);
-                --aqd-err-border: rgba(251, 113, 133, 0.4);
-                --aqd-ok-soft: rgba(16, 185, 129, 0.1);
-                --aqd-ok-border: rgba(16, 185, 129, 0.28);
-                --aqd-track-bg: #0B1222;
-            }
-            .aqd-overlay[data-aqd-theme="light"] {
-                --aqd-bg-overlay: rgba(15, 23, 42, 0.38);
-                --aqd-bg-panel: linear-gradient(160deg, #F8FAFF 0%, #EDF4FF 55%, #F4F0FF 100%);
-                --aqd-border: rgba(59, 130, 246, 0.22);
-                --aqd-text: #334155;
-                --aqd-text-strong: #0F172A;
-                --aqd-text-muted: #64748B;
-                --aqd-text-dim: #94A3B8;
-                --aqd-card-bg: rgba(255, 255, 255, 0.82);
-                --aqd-card-border: rgba(148, 163, 184, 0.28);
-                --aqd-section-bg: rgba(255, 255, 255, 0.72);
-                --aqd-inner-bg: rgba(241, 245, 255, 0.85);
-                --aqd-grid-line: rgba(59, 130, 246, 0.05);
-                --aqd-accent: #2563EB;
-                --aqd-accent-glow: rgba(37, 99, 235, 0.25);
-                --aqd-green: #059669;
-                --aqd-red: #E11D48;
-                --aqd-amber: #D97706;
-                --aqd-blue: #2563EB;
-                --aqd-btn-bg: linear-gradient(180deg, #FFFFFF, #EFF6FF);
-                --aqd-btn-text: #1D4ED8;
-                --aqd-err-soft: rgba(225, 29, 72, 0.08);
-                --aqd-err-border: rgba(225, 29, 72, 0.3);
-                --aqd-ok-soft: rgba(5, 150, 105, 0.08);
-                --aqd-ok-border: rgba(5, 150, 105, 0.28);
-                --aqd-track-bg: #DCE6F7;
+                font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif !important;
             }
             .aqd-overlay.aqd-open { display: flex !important; }
 
+            /* ===== DARK THEME (строгий BI-стиль) ===== */
+            .aqd-overlay[data-aqd-theme="dark"] {
+                background: rgba(5, 10, 20, 0.82) !important;
+                backdrop-filter: blur(6px) !important;
+                -webkit-backdrop-filter: blur(6px) !important;
+                --bg-panel: #0D1526;
+                --bg-header: #0F192E;
+                --bg-card: #131F36;
+                --bg-card-hover: #182742;
+                --bg-inner: #0F1A30;
+                --bg-track: #09101E;
+                --border: #24344F;
+                --border-strong: #3B537A;
+                --text-main: #F8FAFC;
+                --text-sec: #CBD5E1;
+                --text-muted: #94A3B8;
+                --accent: #38BDF8;
+                --accent-strong: #2563EB;
+                --green: #34D399;
+                --red: #F87171;
+                --amber: #FBBF24;
+                --blue: #38BDF8;
+                --btn-bg: #16233B;
+                --btn-text: #E2E8F0;
+                --err-bg: rgba(239, 68, 68, 0.12);
+                --err-border: rgba(248, 113, 113, 0.4);
+                --ok-bg: rgba(16, 185, 129, 0.12);
+                --ok-border: rgba(52, 211, 153, 0.35);
+                --shadow-panel: 0 24px 60px rgba(0, 0, 0, 0.65);
+            }
+
+            /* ===== LIGHT THEME (серьёзная светлая аналитика, чёрный текст) ===== */
+            .aqd-overlay[data-aqd-theme="light"] {
+                background: rgba(15, 23, 42, 0.45) !important;
+                --bg-panel: #F8FAFC;
+                --bg-header: #FFFFFF;
+                --bg-card: #FFFFFF;
+                --bg-card-hover: #F1F5F9;
+                --bg-inner: #F1F5F9;
+                --bg-track: #E2E8F0;
+                --border: #CBD5E1;
+                --border-strong: #94A3B8;
+                --text-main: #0F172A;
+                --text-sec: #334155;
+                --text-muted: #475569;
+                --accent: #1D4ED8;
+                --accent-strong: #1E40AF;
+                --green: #047857;
+                --red: #B91C1C;
+                --amber: #B45309;
+                --blue: #1D4ED8;
+                --btn-bg: #FFFFFF;
+                --btn-text: #0F172A;
+                --err-bg: #FEF2F2;
+                --err-border: #FCA5A5;
+                --ok-bg: #ECFDF5;
+                --ok-border: #6EE7B7;
+                --shadow-panel: 0 20px 50px rgba(15, 23, 42, 0.25);
+            }
+
+            /* Принудительный гротеск внутри дашборда (перебиваем Twine Times New Roman) */
+            .aqd-overlay, .aqd-overlay * {
+                font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif !important;
+                box-sizing: border-box !important;
+            }
+            .aqd-overlay code, .aqd-overlay pre, .aqd-overlay .aqd-mono {
+                font-family: "Consolas", "SFMono-Regular", Menlo, Monaco, monospace !important;
+            }
+
             .aqd-panel {
                 width: 100% !important;
-                max-width: 920px !important;
+                max-width: 940px !important;
                 max-height: 90vh !important;
                 overflow-y: auto !important;
-                background:
-                    radial-gradient(ellipse at 10% 0%, var(--aqd-accent-glow), transparent 45%),
-                    radial-gradient(ellipse at 95% 100%, rgba(168, 85, 247, 0.14), transparent 50%),
-                    var(--aqd-bg-panel) !important;
-                border: 1px solid var(--aqd-border) !important;
-                border-radius: 22px !important;
-                box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55) !important;
-                color: var(--aqd-text) !important;
-                box-sizing: border-box !important;
+                background: var(--bg-panel) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 14px !important;
+                box-shadow: var(--shadow-panel) !important;
+                color: var(--text-main) !important;
                 font-size: 14px !important;
                 line-height: 1.45 !important;
                 text-align: left !important;
                 position: relative !important;
             }
-            .aqd-panel::before {
-                content: "" !important;
-                position: absolute !important;
-                inset: 0 !important;
-                pointer-events: none !important;
-                background-image:
-                    linear-gradient(var(--aqd-grid-line) 1px, transparent 1px),
-                    linear-gradient(90deg, var(--aqd-grid-line) 1px, transparent 1px) !important;
-                background-size: 26px 26px !important;
-                border-radius: 22px !important;
-                z-index: 0 !important;
-            }
-            .aqd-panel * { box-sizing: border-box !important; }
 
             .aqd-panel::-webkit-scrollbar,
-            .aqd-scroll::-webkit-scrollbar { width: 6px !important; height: 6px !important; }
+            .aqd-scroll::-webkit-scrollbar,
+            .aqd-copy-text::-webkit-scrollbar { width: 7px !important; height: 7px !important; }
             .aqd-panel::-webkit-scrollbar-track,
-            .aqd-scroll::-webkit-scrollbar-track {
-                background: rgba(148, 163, 184, 0.15) !important;
+            .aqd-scroll::-webkit-scrollbar-track,
+            .aqd-copy-text::-webkit-scrollbar-track {
+                background: var(--bg-track) !important;
                 border-radius: 999px !important;
             }
             .aqd-panel::-webkit-scrollbar-thumb,
-            .aqd-scroll::-webkit-scrollbar-thumb {
-                background: linear-gradient(180deg, #06B6D4, #8B5CF6) !important;
+            .aqd-scroll::-webkit-scrollbar-thumb,
+            .aqd-copy-text::-webkit-scrollbar-thumb {
+                background: var(--border-strong) !important;
                 border-radius: 999px !important;
             }
 
+            /* Sticky header with always-visible close button */
             .aqd-header {
+                position: sticky !important;
+                top: 0 !important;
+                z-index: 20 !important;
                 display: flex !important;
                 justify-content: space-between !important;
-                align-items: flex-start !important;
-                padding: 22px 26px 18px !important;
-                border-bottom: 1px solid var(--aqd-card-border) !important;
-                position: relative !important;
-                z-index: 1 !important;
+                align-items: center !important;
+                padding: 16px 24px !important;
+                background: var(--bg-header) !important;
+                border-bottom: 1px solid var(--border) !important;
                 gap: 14px !important;
             }
+            .aqd-header-left { min-width: 0 !important; }
             .aqd-kicker {
                 display: inline-flex !important;
                 align-items: center !important;
                 gap: 7px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
                 font-size: 10.5px !important;
-                letter-spacing: 0.14em !important;
+                letter-spacing: 0.08em !important;
                 text-transform: uppercase !important;
-                color: var(--aqd-accent) !important;
+                color: var(--accent) !important;
                 font-weight: 700 !important;
-                margin-bottom: 6px !important;
+                margin-bottom: 4px !important;
             }
             .aqd-kicker::before {
                 content: "" !important;
-                width: 8px !important;
-                height: 8px !important;
+                width: 7px !important;
+                height: 7px !important;
                 border-radius: 50% !important;
-                background: var(--aqd-accent) !important;
-                box-shadow: 0 0 10px var(--aqd-accent) !important;
+                background: var(--accent) !important;
             }
             .aqd-title {
                 margin: 0 !important;
-                font-size: 23px !important;
+                font-size: 20px !important;
                 font-weight: 800 !important;
-                color: var(--aqd-text-strong) !important;
-                letter-spacing: -0.02em !important;
-                font-family: inherit !important;
+                color: var(--text-main) !important;
+                letter-spacing: -0.015em !important;
+                line-height: 1.2 !important;
             }
             .aqd-subtitle {
-                margin-top: 4px !important;
+                margin-top: 3px !important;
                 font-size: 12.5px !important;
-                color: var(--aqd-text-muted) !important;
+                color: var(--text-sec) !important;
+                font-weight: 500 !important;
             }
             .aqd-header-right {
                 display: flex !important;
@@ -1440,164 +1502,164 @@ tw-passage[tags~="l1"] tw-link:hover {
                 gap: 8px !important;
                 flex-shrink: 0 !important;
             }
-            .aqd-icon-btn {
-                width: 36px !important;
-                height: 36px !important;
-                border-radius: 11px !important;
-                border: 1px solid var(--aqd-card-border) !important;
-                background: var(--aqd-card-bg) !important;
-                color: var(--aqd-text-muted) !important;
-                cursor: pointer !important;
-                display: flex !important;
-                align-items: center !important;
-                justify-content: center !important;
-                transition: all 0.15s ease !important;
-                padding: 0 !important;
-            }
-            .aqd-icon-btn:hover {
-                color: var(--aqd-accent) !important;
-                border-color: var(--aqd-accent) !important;
-            }
-            .aqd-close:hover {
-                background: var(--aqd-err-soft) !important;
-                border-color: var(--aqd-red) !important;
-                color: var(--aqd-red) !important;
-            }
             .aqd-status-badge {
                 display: inline-flex !important;
                 align-items: center !important;
-                gap: 7px !important;
-                padding: 6px 12px !important;
-                border-radius: 999px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 10.5px !important;
+                gap: 6px !important;
+                padding: 5px 10px !important;
+                border-radius: 6px !important;
+                font-size: 11px !important;
                 font-weight: 700 !important;
-                letter-spacing: 0.08em !important;
+                letter-spacing: 0.04em !important;
                 text-transform: uppercase !important;
-                background: var(--aqd-ok-soft) !important;
-                color: var(--aqd-green) !important;
-                border: 1px solid var(--aqd-ok-border) !important;
+                background: var(--ok-bg) !important;
+                color: var(--green) !important;
+                border: 1px solid var(--ok-border) !important;
             }
             .aqd-status-badge.progress {
-                background: rgba(56, 189, 248, 0.12) !important;
-                color: var(--aqd-blue) !important;
-                border-color: rgba(56, 189, 248, 0.35) !important;
+                background: var(--bg-inner) !important;
+                color: var(--blue) !important;
+                border-color: var(--border-strong) !important;
             }
             .aqd-status-dot {
                 width: 7px !important;
                 height: 7px !important;
                 border-radius: 50% !important;
                 background: currentColor !important;
-                box-shadow: 0 0 10px currentColor !important;
+            }
+            .aqd-icon-btn {
+                width: 36px !important;
+                height: 36px !important;
+                border-radius: 8px !important;
+                border: 1px solid var(--border) !important;
+                background: var(--btn-bg) !important;
+                color: var(--text-sec) !important;
+                cursor: pointer !important;
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease !important;
+                padding: 0 !important;
+                position: relative !important;
+                z-index: 25 !important;
+            }
+            .aqd-icon-btn:hover {
+                color: var(--text-main) !important;
+                border-color: var(--border-strong) !important;
+                background: var(--bg-card-hover) !important;
+            }
+            .aqd-close:hover {
+                background: var(--err-bg) !important;
+                border-color: var(--err-border) !important;
+                color: var(--red) !important;
             }
 
             .aqd-body {
-                padding: 20px 26px 24px !important;
-                position: relative !important;
-                z-index: 1 !important;
+                padding: 18px 24px 22px !important;
             }
 
+            /* KPI */
             .aqd-kpi-grid {
                 display: grid !important;
                 grid-template-columns: repeat(4, 1fr) !important;
-                gap: 14px !important;
-                margin-bottom: 20px !important;
+                gap: 12px !important;
+                margin-bottom: 16px !important;
             }
             .aqd-kpi {
-                position: relative !important;
-                background: var(--aqd-card-bg) !important;
-                border: 1px solid var(--aqd-card-border) !important;
-                border-radius: 16px !important;
-                padding: 16px 16px 14px !important;
-                overflow: hidden !important;
+                background: var(--bg-card) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 10px !important;
+                padding: 14px 16px !important;
+                transition: border-color 0.15s ease !important;
             }
-            .aqd-kpi::before {
-                content: "" !important;
-                position: absolute !important;
-                top: 0 !important; left: 0 !important; right: 0 !important;
-                height: 2px !important;
-                background: linear-gradient(90deg, transparent, var(--aqd-accent), transparent) !important;
+            .aqd-kpi:hover {
+                border-color: var(--border-strong) !important;
             }
             .aqd-kpi-label {
                 display: flex !important;
                 align-items: center !important;
-                gap: 7px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 10px !important;
+                gap: 6px !important;
+                font-size: 10.5px !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.1em !important;
-                color: var(--aqd-text-muted) !important;
+                letter-spacing: 0.06em !important;
+                color: var(--text-sec) !important;
                 font-weight: 700 !important;
-                margin-bottom: 10px !important;
+                margin-bottom: 8px !important;
             }
             .aqd-kpi-value {
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 26px !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
+                font-size: 25px !important;
                 font-weight: 800 !important;
-                color: var(--aqd-text-strong) !important;
+                color: var(--text-main) !important;
                 font-variant-numeric: tabular-nums !important;
                 line-height: 1.1 !important;
             }
-            .aqd-kpi-value.blue { color: var(--aqd-blue) !important; }
-            .aqd-kpi-value.green { color: var(--aqd-green) !important; }
-            .aqd-kpi-value.red { color: var(--aqd-red) !important; }
-            .aqd-kpi-value.amber { color: var(--aqd-amber) !important; }
+            .aqd-kpi-value.blue { color: var(--blue) !important; }
+            .aqd-kpi-value.green { color: var(--green) !important; }
+            .aqd-kpi-value.red { color: var(--red) !important; }
+            .aqd-kpi-value.amber { color: var(--amber) !important; }
             .aqd-kpi-sub {
-                margin-top: 7px !important;
+                margin-top: 6px !important;
                 font-size: 11.5px !important;
-                color: var(--aqd-text-dim) !important;
+                color: var(--text-muted) !important;
+                font-weight: 500 !important;
             }
 
+            /* Progress */
             .aqd-progress-box {
-                background: var(--aqd-inner-bg) !important;
-                border: 1px solid var(--aqd-card-border) !important;
-                border-radius: 16px !important;
-                padding: 16px 18px !important;
-                margin-bottom: 18px !important;
+                background: var(--bg-card) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 10px !important;
+                padding: 14px 16px !important;
+                margin-bottom: 16px !important;
             }
             .aqd-progress-top {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
-                margin-bottom: 10px !important;
+                margin-bottom: 8px !important;
             }
             .aqd-progress-title {
-                font-size: 12px !important;
+                font-size: 11.5px !important;
                 font-weight: 700 !important;
-                color: var(--aqd-text) !important;
+                color: var(--text-sec) !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.08em !important;
+                letter-spacing: 0.06em !important;
             }
             .aqd-progress-pct {
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
                 font-size: 13px !important;
                 font-weight: 800 !important;
-                color: var(--aqd-accent) !important;
+                color: var(--accent) !important;
             }
             .aqd-progress-track {
-                height: 9px !important;
-                background: var(--aqd-track-bg) !important;
+                height: 8px !important;
+                background: var(--bg-track) !important;
                 border-radius: 999px !important;
                 overflow: hidden !important;
             }
             .aqd-progress-fill {
                 height: 100% !important;
                 border-radius: 999px !important;
-                background: linear-gradient(90deg, #06B6D4 0%, #3B82F6 45%, #A855F7 80%, #EC4899 100%) !important;
-                transition: width 0.35s ease !important;
+                background: var(--accent-strong) !important;
+                transition: width 0.3s ease !important;
+            }
+            .aqd-overlay[data-aqd-theme="dark"] .aqd-progress-fill {
+                background: linear-gradient(90deg, #0284C7, #38BDF8) !important;
             }
 
+            /* Columns */
             .aqd-columns {
                 display: grid !important;
                 grid-template-columns: 1.15fr 0.85fr !important;
-                gap: 16px !important;
-                margin-bottom: 18px !important;
+                gap: 14px !important;
+                margin-bottom: 16px !important;
             }
             .aqd-section {
-                background: var(--aqd-section-bg) !important;
-                border: 1px solid var(--aqd-card-border) !important;
-                border-radius: 16px !important;
-                padding: 15px 16px !important;
+                background: var(--bg-card) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 10px !important;
+                padding: 14px 16px !important;
                 min-height: 190px !important;
             }
             .aqd-section-title {
@@ -1605,35 +1667,33 @@ tw-passage[tags~="l1"] tw-link:hover {
                 align-items: center !important;
                 justify-content: space-between !important;
                 gap: 8px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 11px !important;
-                font-weight: 700 !important;
+                font-size: 11.5px !important;
+                font-weight: 800 !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.1em !important;
-                color: var(--aqd-text-muted) !important;
+                letter-spacing: 0.06em !important;
+                color: var(--text-main) !important;
                 margin-bottom: 12px !important;
                 padding-bottom: 9px !important;
-                border-bottom: 1px solid var(--aqd-card-border) !important;
+                border-bottom: 1px solid var(--border) !important;
             }
             .aqd-section-title > span:first-child {
                 display: inline-flex !important;
                 align-items: center !important;
-                gap: 8px !important;
+                gap: 7px !important;
             }
             .aqd-scroll {
-                max-height: 310px !important;
+                max-height: 320px !important;
                 overflow-y: auto !important;
-                padding-right: 6px !important;
+                padding-right: 4px !important;
             }
 
-            /* Detailed error cards */
+            /* Error cards */
             .aqd-err-card {
-                background: var(--aqd-card-bg) !important;
-                border: 1px solid var(--aqd-card-border) !important;
-                border-radius: 12px !important;
-                padding: 11px 12px !important;
+                background: var(--bg-inner) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 8px !important;
+                padding: 12px 13px !important;
                 margin-bottom: 10px !important;
-                position: relative !important;
             }
             .aqd-err-card:last-child { margin-bottom: 0 !important; }
             .aqd-err-top {
@@ -1645,90 +1705,92 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
             .aqd-err-qtitle {
                 font-weight: 800 !important;
-                font-size: 13px !important;
-                color: var(--aqd-text-strong) !important;
+                font-size: 13.5px !important;
+                color: var(--text-main) !important;
             }
             .aqd-err-count {
-                background: var(--aqd-err-soft) !important;
-                color: var(--aqd-red) !important;
-                border: 1px solid var(--aqd-err-border) !important;
-                padding: 2px 9px !important;
-                border-radius: 999px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 11px !important;
+                background: var(--err-bg) !important;
+                color: var(--red) !important;
+                border: 1px solid var(--err-border) !important;
+                padding: 2px 8px !important;
+                border-radius: 5px !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
+                font-size: 11.5px !important;
                 font-weight: 800 !important;
                 white-space: nowrap !important;
             }
             .aqd-err-bar-track {
-                height: 5px !important;
-                background: var(--aqd-track-bg) !important;
+                height: 4px !important;
+                background: var(--bg-track) !important;
                 border-radius: 999px !important;
                 overflow: hidden !important;
-                margin-bottom: 8px !important;
+                margin-bottom: 9px !important;
             }
             .aqd-err-bar-fill {
                 height: 100% !important;
                 border-radius: 999px !important;
-                background: linear-gradient(90deg, #F43F5E, #FB923C) !important;
+                background: var(--red) !important;
                 transition: width 0.3s ease !important;
             }
             .aqd-err-qtext {
-                font-size: 11.5px !important;
-                color: var(--aqd-text-muted) !important;
-                margin-bottom: 7px !important;
-                line-height: 1.35 !important;
+                font-size: 12.5px !important;
+                color: var(--text-sec) !important;
+                margin-bottom: 8px !important;
+                line-height: 1.4 !important;
+                font-weight: 500 !important;
             }
             .aqd-err-answers {
                 display: flex !important;
                 flex-direction: column !important;
-                gap: 4px !important;
-                font-size: 12px !important;
+                gap: 5px !important;
+                font-size: 12.5px !important;
             }
             .aqd-err-wrong {
-                color: var(--aqd-red) !important;
-                font-weight: 600 !important;
+                color: var(--red) !important;
+                font-weight: 700 !important;
             }
             .aqd-err-wrong code {
-                background: var(--aqd-err-soft) !important;
-                border: 1px solid var(--aqd-err-border) !important;
-                padding: 1px 5px !important;
-                border-radius: 5px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 11px !important;
+                background: var(--err-bg) !important;
+                border: 1px solid var(--err-border) !important;
+                padding: 1px 6px !important;
+                border-radius: 4px !important;
+                font-size: 11.5px !important;
+                color: var(--red) !important;
             }
             .aqd-err-correct {
-                color: var(--aqd-green) !important;
-                font-weight: 600 !important;
+                color: var(--green) !important;
+                font-weight: 700 !important;
             }
             .aqd-err-correct code {
-                background: var(--aqd-ok-soft) !important;
-                border: 1px solid var(--aqd-ok-border) !important;
-                padding: 1px 5px !important;
-                border-radius: 5px !important;
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 11px !important;
+                background: var(--ok-bg) !important;
+                border: 1px solid var(--ok-border) !important;
+                padding: 1px 6px !important;
+                border-radius: 4px !important;
+                font-size: 11.5px !important;
+                color: var(--green) !important;
             }
             .aqd-err-rec {
-                margin-top: 6px !important;
-                font-size: 11px !important;
-                color: var(--aqd-text-muted) !important;
-                background: var(--aqd-inner-bg) !important;
-                border-left: 3px solid var(--aqd-amber) !important;
-                padding: 5px 8px !important;
-                border-radius: 0 6px 6px 0 !important;
-                line-height: 1.35 !important;
+                margin-top: 8px !important;
+                font-size: 12px !important;
+                color: var(--text-sec) !important;
+                background: var(--bg-card) !important;
+                border-left: 3px solid var(--amber) !important;
+                padding: 7px 10px !important;
+                border-radius: 0 5px 5px 0 !important;
+                line-height: 1.4 !important;
+                font-weight: 500 !important;
             }
 
             .aqd-ok-box {
                 display: flex !important;
                 align-items: center !important;
-                gap: 10px !important;
-                color: var(--aqd-green) !important;
-                background: var(--aqd-ok-soft) !important;
-                border: 1px solid var(--aqd-ok-border) !important;
-                border-radius: 12px !important;
+                gap: 9px !important;
+                color: var(--green) !important;
+                background: var(--ok-bg) !important;
+                border: 1px solid var(--ok-border) !important;
+                border-radius: 8px !important;
                 padding: 12px 14px !important;
-                font-size: 12.5px !important;
+                font-size: 13px !important;
                 font-weight: 600 !important;
             }
 
@@ -1737,9 +1799,9 @@ tw-passage[tags~="l1"] tw-link:hover {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
-                padding: 6px 4px !important;
-                border-bottom: 1px solid var(--aqd-card-border) !important;
-                font-size: 12px !important;
+                padding: 7px 2px !important;
+                border-bottom: 1px solid var(--border) !important;
+                font-size: 12.5px !important;
                 gap: 10px !important;
             }
             .aqd-log-row:last-child { border-bottom: none !important; }
@@ -1750,79 +1812,183 @@ tw-passage[tags~="l1"] tw-link:hover {
                 min-width: 0 !important;
             }
             .aqd-log-dot {
-                width: 8px !important;
-                height: 8px !important;
+                width: 7px !important;
+                height: 7px !important;
                 border-radius: 50% !important;
                 flex-shrink: 0 !important;
             }
-            .aqd-dot-correct { background: var(--aqd-green) !important; box-shadow: 0 0 8px var(--aqd-green) !important; }
-            .aqd-dot-error { background: var(--aqd-red) !important; box-shadow: 0 0 8px var(--aqd-red) !important; }
-            .aqd-dot-question { background: var(--aqd-blue) !important; box-shadow: 0 0 8px var(--aqd-blue) !important; }
-            .aqd-dot-explain { background: var(--aqd-amber) !important; box-shadow: 0 0 8px var(--aqd-amber) !important; }
-            .aqd-dot-info { background: var(--aqd-text-dim) !important; }
+            .aqd-dot-correct { background: var(--green) !important; }
+            .aqd-dot-error { background: var(--red) !important; }
+            .aqd-dot-question { background: var(--blue) !important; }
+            .aqd-dot-explain { background: var(--amber) !important; }
+            .aqd-dot-info { background: var(--text-muted) !important; }
             .aqd-log-name {
-                color: var(--aqd-text) !important;
+                color: var(--text-main) !important;
+                font-weight: 500 !important;
                 white-space: nowrap !important;
                 overflow: hidden !important;
                 text-overflow: ellipsis !important;
             }
             .aqd-log-time {
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                color: var(--aqd-text-dim) !important;
-                font-size: 11px !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
+                color: var(--text-muted) !important;
+                font-size: 11.5px !important;
                 white-space: nowrap !important;
             }
 
+            /* Footer */
             .aqd-footer {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
                 gap: 12px !important;
-                padding-top: 16px !important;
-                border-top: 1px solid var(--aqd-card-border) !important;
+                padding-top: 14px !important;
+                border-top: 1px solid var(--border) !important;
                 flex-wrap: wrap !important;
             }
             .aqd-meta {
-                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
-                font-size: 11.5px !important;
-                color: var(--aqd-text-dim) !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
+                font-size: 12px !important;
+                color: var(--text-sec) !important;
+                font-weight: 500 !important;
             }
-            .aqd-actions { display: flex !important; gap: 10px !important; flex-wrap: wrap !important; }
+            .aqd-actions { display: flex !important; gap: 8px !important; flex-wrap: wrap !important; align-items: center !important; }
             .aqd-btn {
                 display: inline-flex !important;
                 align-items: center !important;
-                gap: 7px !important;
-                padding: 9px 15px !important;
-                border-radius: 11px !important;
-                font-size: 12px !important;
+                gap: 6px !important;
+                padding: 8px 14px !important;
+                border-radius: 7px !important;
+                font-size: 12.5px !important;
                 font-weight: 700 !important;
                 cursor: pointer !important;
-                font-family: inherit !important;
-                border: 1px solid var(--aqd-border) !important;
-                background: var(--aqd-btn-bg) !important;
-                color: var(--aqd-btn-text) !important;
+                font-family: "Inter", "Segoe UI", Arial, sans-serif !important;
+                border: 1px solid var(--border) !important;
+                background: var(--btn-bg) !important;
+                color: var(--btn-text) !important;
+                transition: background 0.14s ease, border-color 0.14s ease !important;
             }
             .aqd-btn:hover {
-                border-color: var(--aqd-accent) !important;
-                color: var(--aqd-text-strong) !important;
-                transform: translateY(-1px) !important;
+                border-color: var(--border-strong) !important;
+                background: var(--bg-card-hover) !important;
+            }
+            .aqd-btn-primary {
+                background: var(--accent-strong) !important;
+                border-color: var(--accent-strong) !important;
+                color: #FFFFFF !important;
+            }
+            .aqd-btn-primary:hover {
+                background: var(--accent) !important;
+                border-color: var(--accent) !important;
+                color: #FFFFFF !important;
             }
             .aqd-btn-danger {
-                border-color: var(--aqd-err-border) !important;
-                color: var(--aqd-red) !important;
-                background: var(--aqd-err-soft) !important;
+                border-color: var(--err-border) !important;
+                color: var(--red) !important;
+                background: var(--err-bg) !important;
             }
             .aqd-btn-danger:hover {
-                border-color: var(--aqd-red) !important;
-                color: var(--aqd-red) !important;
+                border-color: var(--red) !important;
+            }
+
+            /* Inline confirmation & toast */
+            .aqd-confirm-box {
+                display: inline-flex !important;
+                align-items: center !important;
+                gap: 8px !important;
+                background: var(--err-bg) !important;
+                border: 1px solid var(--err-border) !important;
+                padding: 4px 8px 4px 12px !important;
+                border-radius: 7px !important;
+                font-size: 12px !important;
+                color: var(--text-main) !important;
+                font-weight: 600 !important;
+            }
+            .aqd-toast {
+                position: sticky !important;
+                bottom: 0 !important;
+                margin: 0 24px 14px 24px !important;
+                padding: 10px 14px !important;
+                border-radius: 8px !important;
+                background: var(--accent-strong) !important;
+                color: #FFFFFF !important;
+                font-size: 12.5px !important;
+                font-weight: 600 !important;
+                display: flex !important;
+                justify-content: space-between !important;
+                align-items: center !important;
+                gap: 12px !important;
+                z-index: 30 !important;
+                box-shadow: 0 6px 18px rgba(0,0,0,0.25) !important;
+            }
+            .aqd-toast button {
+                background: transparent !important;
+                border: none !important;
+                color: #FFFFFF !important;
+                cursor: pointer !important;
+                font-weight: 800 !important;
+                font-size: 14px !important;
+                padding: 0 4px !important;
+            }
+
+            /* Copy report modal inside dashboard */
+            .aqd-copy-modal {
+                position: fixed !important;
+                inset: 0 !important;
+                z-index: 2147483647 !important;
+                background: rgba(15, 23, 42, 0.65) !important;
+                display: none !important;
+                align-items: center !important;
+                justify-content: center !important;
+                padding: 20px !important;
+            }
+            .aqd-copy-modal.aqd-open { display: flex !important; }
+            .aqd-copy-dialog {
+                width: 100% !important;
+                max-width: 640px !important;
+                background: var(--bg-panel) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 12px !important;
+                box-shadow: var(--shadow-panel) !important;
+                padding: 18px !important;
+                color: var(--text-main) !important;
+            }
+            .aqd-copy-dialog-title {
+                font-size: 15px !important;
+                font-weight: 800 !important;
+                margin-bottom: 10px !important;
+                display: flex !important;
+                justify-content: space-between !important;
+                align-items: center !important;
+            }
+            .aqd-copy-text {
+                width: 100% !important;
+                height: 260px !important;
+                resize: vertical !important;
+                background: var(--bg-inner) !important;
+                color: var(--text-main) !important;
+                border: 1px solid var(--border) !important;
+                border-radius: 8px !important;
+                padding: 10px 12px !important;
+                font-family: "Consolas", "SFMono-Regular", Menlo, monospace !important;
+                font-size: 12px !important;
+                line-height: 1.45 !important;
+                margin-bottom: 12px !important;
+                outline: none !important;
+            }
+            .aqd-copy-dialog-actions {
+                display: flex !important;
+                justify-content: flex-end !important;
+                gap: 8px !important;
             }
 
             @media (max-width: 760px) {
                 .aqd-kpi-grid { grid-template-columns: repeat(2, 1fr) !important; }
                 .aqd-columns { grid-template-columns: 1fr !important; }
-                .aqd-header { padding: 16px 16px 14px !important; }
-                .aqd-body { padding: 16px !important; }
-                .aqd-title { font-size: 18px !important; }
+                .aqd-header { padding: 14px 16px !important; }
+                .aqd-body { padding: 14px 16px 18px !important; }
+                .aqd-title { font-size: 17px !important; }
+                .aqd-theme-txt { display: none !important; }
             }
         `;
         document.head.appendChild(style);
@@ -1835,7 +2001,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         const btn = document.createElement('button');
         btn.id = 'aqd-fab';
         btn.className = 'aqd-fab';
-        btn.title = 'Протокол диагностики';
+        btn.title = 'Протокол отладки';
         btn.innerHTML = ICONS.chart;
         btn.onclick = openDashboard;
         document.body.appendChild(btn);
@@ -1847,7 +2013,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         overlay.innerHTML = `
             <div class="aqd-panel">
                 <div class="aqd-header">
-                    <div>
+                    <div class="aqd-header-left">
                         <div class="aqd-kicker">Панель отладки · Телеметрия системы</div>
                         <h2 class="aqd-title">Протокол отладки приложения</h2>
                         <div class="aqd-subtitle">Дисциплина: «Основы программирования»</div>
@@ -1858,18 +2024,66 @@ tw-passage[tags~="l1"] tw-link:hover {
                             <span id="aqd-status-text">В ПРОЦЕССЕ</span>
                         </div>
                         <button class="aqd-icon-btn" id="aqd-theme-btn" title="Переключить тему"></button>
-                        <button class="aqd-icon-btn aqd-close" id="aqd-close" title="Закрыть">${ICONS.close}</button>
+                        <button class="aqd-icon-btn aqd-close" id="aqd-close" title="Закрыть (Esc)">${ICONS.close}</button>
                     </div>
                 </div>
                 <div class="aqd-body">
                     <div id="aqd-content"></div>
+                </div>
+            </div>
+            <div class="aqd-copy-modal" id="aqd-copy-modal">
+                <div class="aqd-copy-dialog">
+                    <div class="aqd-copy-dialog-title">
+                        <span>Отчёт по диагностике</span>
+                        <button class="aqd-icon-btn" id="aqd-copy-modal-x" title="Закрыть">${ICONS.close}</button>
+                    </div>
+                    <textarea class="aqd-copy-text" id="aqd-copy-textarea" readonly></textarea>
+                    <div class="aqd-copy-dialog-actions">
+                        <button class="aqd-btn aqd-btn-primary" id="aqd-copy-modal-select">Выделить всё</button>
+                        <button class="aqd-btn" id="aqd-copy-modal-close">Закрыть</button>
+                    </div>
                 </div>
             </div>`;
         document.body.appendChild(overlay);
         document.getElementById('aqd-close').onclick = closeDashboard;
         document.getElementById('aqd-theme-btn').onclick = toggleTheme;
 
+        // Copy modal handlers
+        const copyModal = document.getElementById('aqd-copy-modal');
+        const copyClose = () => { copyModal.classList.remove('aqd-open'); };
+        document.getElementById('aqd-copy-modal-x').onclick = copyClose;
+        document.getElementById('aqd-copy-modal-close').onclick = copyClose;
+        document.getElementById('aqd-copy-modal-select').onclick = () => {
+            const ta = document.getElementById('aqd-copy-textarea');
+            ta.focus();
+            ta.select();
+        };
+        copyModal.onclick = (e) => { if (e.target === copyModal) copyClose(); };
+
         applyTheme(getTheme());
+    }
+
+    function showToast(message) {
+        const panel = document.querySelector('.aqd-panel');
+        if (!panel) return;
+        let toast = document.getElementById('aqd-toast');
+        if (toast) toast.remove();
+        toast = document.createElement('div');
+        toast.id = 'aqd-toast';
+        toast.className = 'aqd-toast';
+        toast.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" title="Скрыть">✕</button>`;
+        panel.appendChild(toast);
+        toast.querySelector('button').onclick = () => toast.remove();
+        setTimeout(() => { if (toast && toast.parentNode) toast.remove(); }, 3500);
+    }
+
+    function openCopyFallback(reportText) {
+        const modal = document.getElementById('aqd-copy-modal');
+        const ta = document.getElementById('aqd-copy-textarea');
+        if (!modal || !ta) return;
+        ta.value = reportText;
+        modal.classList.add('aqd-open');
+        setTimeout(() => { ta.focus(); ta.select(); }, 50);
     }
 
     function openDashboard() {
@@ -1878,6 +2092,11 @@ tw-passage[tags~="l1"] tw-link:hover {
     }
 
     function closeDashboard() {
+        const copyModal = document.getElementById('aqd-copy-modal');
+        if (copyModal && copyModal.classList.contains('aqd-open')) {
+            copyModal.classList.remove('aqd-open');
+            return;
+        }
         const o = document.getElementById('aqd-overlay');
         if (o) { o.classList.remove('aqd-open'); resumeTimer(); }
     }
@@ -1927,7 +2146,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         const progress = Math.round((uniqueDone / TOTAL_QUESTIONS) * 100);
         const accClass = totalAnswers === 0 ? '' : (accuracy >= 80 ? 'green' : (accuracy >= 50 ? 'amber' : 'red'));
 
-        // --- Построение информативного блока ошибок ---
+        // --- Ошибки по вопросам ---
         const qStats = (stats.analytics && stats.analytics.byQuestion) ? stats.analytics.byQuestion : {};
         const qEntries = Object.entries(qStats).filter(([, v]) => v && v.wrong > 0).sort((a, b) => b[1].wrong - a[1].wrong);
 
@@ -1940,10 +2159,10 @@ tw-passage[tags~="l1"] tw-link:hover {
                 const pct = Math.round(((q.wrong || 0) / maxWrong) * 100);
                 const wrongList = Object.entries(q.wrongByAnswer || {}).sort((a, b) => b[1] - a[1]);
                 const wrongHtml = wrongList.map(([ans, cnt]) =>
-                    `<div class="aqd-err-wrong">✕ ${escapeHtml(ans)} <span style="opacity:.75">(${cnt}×)</span></div>`
+                    `<div class="aqd-err-wrong">✕ Неверно: <code>${escapeHtml(ans)}</code> <span style="opacity:.8">(${cnt}×)</span></div>`
                 ).join('');
                 const correctHtml = (q.correctAnswers && q.correctAnswers.length)
-                    ? `<div class="aqd-err-correct">✓ Верно: <code>${escapeHtml(q.correctAnswers.join(' | '))}</code></div>`
+                    ? `<div class="aqd-err-correct">✓ Верно: ${q.correctAnswers.map(c => `<code>${escapeHtml(c)}</code>`).join(' или ')}</div>`
                     : '';
                 const recHtml = q.recommendation
                     ? `<div class="aqd-err-rec">${escapeHtml(q.recommendation)}</div>`
@@ -1972,7 +2191,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         const recent = (stats.passages || []).slice(-30).reverse();
         let timelineHtml = '';
         if (recent.length === 0) {
-            timelineHtml = '<div style="color:var(--aqd-text-dim);font-size:12px;">Журнал пока пуст</div>';
+            timelineHtml = `<div style="color:var(--text-muted);font-size:12.5px;">Журнал пока пуст</div>`;
         } else {
             timelineHtml = '<div class="aqd-scroll">' + recent.map(p => {
                 const st = p.status || 'info';
@@ -2042,7 +2261,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 <div class="aqd-meta">
                     Сессий: ${stats.sessions || 1} · Попыток: ${stats.questionAttempts || 0} · Заходов: ${stats.runs || 1}
                 </div>
-                <div class="aqd-actions">
+                <div class="aqd-actions" id="aqd-footer-actions">
                     <button class="aqd-btn" id="aqd-copy">${ICONS.download} Скопировать отчёт</button>
                     <button class="aqd-btn aqd-btn-danger" id="aqd-reset">Сбросить статистику</button>
                 </div>
@@ -2051,11 +2270,21 @@ tw-passage[tags~="l1"] tw-link:hover {
         const resetBtn = document.getElementById('aqd-reset');
         if (resetBtn) {
             resetBtn.onclick = () => {
-                if (confirm('Сбросить всю статистику прохождения и динамику ошибок?')) {
+                const actions = document.getElementById('aqd-footer-actions');
+                if (!actions) return;
+                actions.innerHTML = `
+                    <div class="aqd-confirm-box">
+                        <span>Сбросить всю статистику?</span>
+                        <button class="aqd-btn aqd-btn-danger" id="aqd-reset-yes">Да, сбросить</button>
+                        <button class="aqd-btn" id="aqd-reset-no">Отмена</button>
+                    </div>
+                `;
+                document.getElementById('aqd-reset-no').onclick = () => updateDashboardUI();
+                document.getElementById('aqd-reset-yes').onclick = () => {
                     safeRemove(STORAGE_KEY);
-                    safeSessionSet('prog_aqd_auto_opened_v3', '');
+                    safeSessionSet('prog_aqd_auto_opened_v4', '');
                     location.reload();
-                }
+                };
             };
         }
 
@@ -2083,7 +2312,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                             lines.push(`   Неверно: ${ans} (${cnt} раз)`);
                         });
                         if (q.correctAnswers && q.correctAnswers.length) {
-                            lines.push(`   Верно: ${q.correctAnswers.join(' | ')}`);
+                            lines.push(`   Верно: ${q.correctAnswers.join(' или ')}`);
                         }
                         if (q.recommendation) {
                             lines.push(`   Пояснение: ${q.recommendation}`);
@@ -2091,13 +2320,33 @@ tw-passage[tags~="l1"] tw-link:hover {
                     });
                 }
                 const report = lines.join('\n');
+
+                const fallbackCopy = () => {
+                    try {
+                        const ta = document.createElement('textarea');
+                        ta.value = report;
+                        ta.style.position = 'fixed';
+                        ta.style.left = '-9999px';
+                        document.body.appendChild(ta);
+                        ta.select();
+                        const ok = document.execCommand('copy');
+                        document.body.removeChild(ta);
+                        if (ok) {
+                            showToast('Отчёт скопирован в буфер обмена');
+                        } else {
+                            openCopyFallback(report);
+                        }
+                    } catch (e) {
+                        openCopyFallback(report);
+                    }
+                };
+
                 if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(report).then(() => {
-                        copyBtn.textContent = 'Скопировано ✓';
-                        setTimeout(() => { copyBtn.innerHTML = ICONS.download + ' Скопировать отчёт'; }, 1600);
-                    }).catch(() => { alert(report); });
+                    navigator.clipboard.writeText(report)
+                        .then(() => showToast('Отчёт скопирован в буфер обмена'))
+                        .catch(() => fallbackCopy());
                 } else {
-                    alert(report);
+                    fallbackCopy();
                 }
             };
         }
@@ -2112,7 +2361,35 @@ tw-passage[tags~="l1"] tw-link:hover {
         loadStats();
         createDashboardUI();
 
-        const observer = new MutationObserver(() => scheduleRecord(140));
+        // Перехват кликов по ссылкам Twine ДО перехода
+        document.addEventListener('click', function(e) {
+            const target = e.target;
+            const link = target && target.closest ? target.closest('tw-link, tw-link.visited, a') : null;
+            if (!link) return;
+            if (link.closest('#aqd-overlay') || link.closest('#aqd-fab')) return;
+            const orig = link.getAttribute('data-aqd-orig-text');
+            const label = (orig !== null ? orig : (link.textContent || '')).trim();
+            const curInfo = resolveCurrentPassage();
+            const curName = curInfo ? curInfo.name : currentPassageName;
+            const qPass = (curInfo && curInfo.isQuestion) ? curName : lastQuestionPassage;
+            pendingClick = {
+                label: label,
+                passage: curName,
+                questionPassage: qPass
+            };
+        }, true);
+
+        // Закрытие по Esc
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                const overlay = document.getElementById('aqd-overlay');
+                if (overlay && overlay.classList.contains('aqd-open')) {
+                    closeDashboard();
+                }
+            }
+        });
+
+        const observer = new MutationObserver(() => scheduleRecord(130));
         observer.observe(document.body, {
             childList: true,
             subtree: true,
