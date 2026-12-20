@@ -709,10 +709,10 @@ tw-passage[tags~="l1"] tw-link:hover {
 (function() {
     'use strict';
 
-    if (window.__aqdLoaded) return;
-    window.__aqdLoaded = true;
+    if (window.__aqdLoadedV2) return;
+    window.__aqdLoadedV2 = true;
 
-    const STORAGE_KEY = 'prog_quest_telemetry_v1';
+    const STORAGE_KEY = 'prog_quest_telemetry_v2';
     let TOTAL_QUESTIONS = 16;
 
     const defaultStats = () => ({
@@ -730,7 +730,6 @@ tw-passage[tags~="l1"] tw-link:hover {
     });
 
     let stats = defaultStats();
-
     let passageMap = {};
     let currentPassageName = null;
     let currentStart = null;
@@ -880,18 +879,31 @@ tw-passage[tags~="l1"] tw-link:hover {
         const hasSuccessText = /^Верно\b/i.test(domText) && !/Не\s*верно/i.test(domText);
         const hasErrorText = /^Не\s*верно\b/i.test(domText);
 
-        // Важно: не считаем тег l3 ответом (у sit-пассажей тут тег l3 sit)
         const hasSuccess = hasSuccessClass || hasSuccessText;
         const hasError = hasErrorClass || hasErrorText || tags.includes('l4');
 
         const isExplanation = tags.includes('l15');
         const isQuestion = tags.includes('l2');
-        const isSituation = tags.includes('sit');
         const isStart = tags.includes('l1') || name === 'Пользователь';
         const isFinal = tags.includes('sit_final') ||
                         /Финал|Напутствие|Квест завершён/i.test(name + ' ' + domText);
 
-        return { name, tags, domText, hasSuccess, hasError, isExplanation, isQuestion, isSituation, isStart, isFinal };
+        return { name, tags, domText, hasSuccess, hasError, isExplanation, isQuestion, isStart, isFinal };
+    }
+
+    // ---------- Clean error link labels (1A, 2B...) ----------
+    function cleanErrorLinks() {
+        const links = document.querySelectorAll('tw-link, tw-link.visited');
+        for (let i = 0; i < links.length; i++) {
+            const link = links[i];
+            if (link.getAttribute('data-clean-done') === '1') continue;
+            const txt = (link.textContent || '').trim();
+            const m = txt.match(/^(Пояснение\s+не\s*верного\s+ответа)\s+[0-9A-Za-zА-Яа-яЁё\-]+$/i);
+            if (m) {
+                link.textContent = m[1];
+                link.setAttribute('data-clean-done', '1');
+            }
+        }
     }
 
     // ---------- Timer ----------
@@ -920,9 +932,19 @@ tw-passage[tags~="l1"] tw-link:hover {
         saveStats();
     }
 
+    function updateFabPosition(isStart) {
+        const btn = document.getElementById('aqd-fab');
+        if (!btn) return;
+        if (isStart) btn.classList.add('aqd-fab-start');
+        else btn.classList.remove('aqd-fab-start');
+    }
+
     function recordPassage() {
         const info = resolveCurrentPassage();
         if (!info) return;
+
+        updateFabPosition(info.isStart);
+
         if (info.name === currentPassageName) return;
 
         if (lastWasStart && !info.isStart && stats.completed) {
@@ -969,20 +991,23 @@ tw-passage[tags~="l1"] tw-link:hover {
         saveStats();
         refreshIfOpen();
 
-        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v1')) {
-            safeSessionSet('prog_aqd_auto_opened_v1', '1');
+        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v2')) {
+            safeSessionSet('prog_aqd_auto_opened_v2', '1');
             setTimeout(openDashboard, 450);
         }
     }
 
     function scheduleRecord(delay) {
         if (recordTimer) clearTimeout(recordTimer);
-        recordTimer = setTimeout(recordPassage, delay || 140);
+        recordTimer = setTimeout(() => {
+            recordPassage();
+            cleanErrorLinks();
+        }, delay || 140);
     }
 
     // ---------- SVG icons ----------
     const ICONS = {
-        chart: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line><line x1="2" y1="20" x2="22" y2="20"></line></svg>',
+        chart: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"></path><path d="M7 16l4-6 4 3 5-8"></path></svg>',
         close: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
         clock: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
         target: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>',
@@ -992,44 +1017,62 @@ tw-passage[tags~="l1"] tw-link:hover {
         download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>'
     };
 
-    // ---------- Styles ----------
+    // ---------- Styles: Cyber Debugger HUD ----------
     function injectStyles() {
         if (document.getElementById('aqd-styles')) return;
         const style = document.createElement('style');
         style.id = 'aqd-styles';
         style.textContent = `
+            /* FAB */
             .aqd-fab {
                 position: fixed !important;
-                top: 20px !important;
-                right: 20px !important;
+                top: 18px !important;
+                right: 18px !important;
                 z-index: 2147483646 !important;
                 width: 52px !important;
                 height: 52px !important;
-                border-radius: 14px !important;
+                border-radius: 16px !important;
                 border: 1px solid rgba(56, 189, 248, 0.45) !important;
-                background: linear-gradient(145deg, #1E293B, #0F172A) !important;
+                background:
+                    radial-gradient(circle at 20% 10%, rgba(0, 229, 255, 0.25), transparent 55%),
+                    radial-gradient(circle at 90% 90%, rgba(168, 85, 247, 0.3), transparent 55%),
+                    linear-gradient(145deg, #0B1222, #060913) !important;
                 color: #38BDF8 !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
                 cursor: pointer !important;
-                box-shadow: 0 8px 24px rgba(0,0,0,0.4), 0 0 0 4px rgba(56,189,248,0.08) !important;
-                transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease !important;
+                box-shadow:
+                    0 10px 28px rgba(0, 0, 0, 0.6),
+                    0 0 18px rgba(56, 189, 248, 0.22),
+                    inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+                transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease, bottom 0.25s ease !important;
                 padding: 0 !important;
                 line-height: 1 !important;
             }
-            .aqd-fab:hover {
-                transform: translateY(-2px) !important;
-                border-color: rgba(56, 189, 248, 0.85) !important;
-                box-shadow: 0 12px 28px rgba(0,0,0,0.55), 0 0 18px rgba(56,189,248,0.35) !important;
+            .aqd-fab.aqd-fab-start {
+                top: auto !important;
+                bottom: 18px !important;
+                right: 18px !important;
             }
+            .aqd-fab:hover {
+                transform: translateY(-2px) scale(1.03) !important;
+                border-color: rgba(0, 229, 255, 0.9) !important;
+                color: #7DD3FC !important;
+                box-shadow:
+                    0 14px 32px rgba(0, 0, 0, 0.7),
+                    0 0 24px rgba(168, 85, 247, 0.45),
+                    0 0 12px rgba(0, 229, 255, 0.4) !important;
+            }
+
+            /* Overlay */
             .aqd-overlay {
                 position: fixed !important;
                 inset: 0 !important;
                 z-index: 2147483647 !important;
-                background: rgba(2, 6, 23, 0.78) !important;
-                backdrop-filter: blur(6px) !important;
-                -webkit-backdrop-filter: blur(6px) !important;
+                background: rgba(2, 5, 12, 0.84) !important;
+                backdrop-filter: blur(10px) !important;
+                -webkit-backdrop-filter: blur(10px) !important;
                 display: none !important;
                 align-items: center !important;
                 justify-content: center !important;
@@ -1038,88 +1081,155 @@ tw-passage[tags~="l1"] tw-link:hover {
                 box-sizing: border-box !important;
             }
             .aqd-overlay.aqd-open { display: flex !important; }
+
+            /* Panel */
             .aqd-panel {
                 width: 100% !important;
-                max-width: 860px !important;
+                max-width: 900px !important;
                 max-height: 90vh !important;
                 overflow-y: auto !important;
-                background: linear-gradient(180deg, #0F172A 0%, #111827 100%) !important;
-                border: 1px solid rgba(148, 163, 184, 0.2) !important;
-                border-radius: 20px !important;
-                box-shadow: 0 24px 70px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.06) !important;
+                background:
+                    radial-gradient(ellipse at 10% 0%, rgba(0, 229, 255, 0.12), transparent 45%),
+                    radial-gradient(ellipse at 95% 100%, rgba(168, 85, 247, 0.15), transparent 50%),
+                    linear-gradient(180deg, #070C18 0%, #050812 100%) !important;
+                border: 1px solid rgba(56, 189, 248, 0.22) !important;
+                border-radius: 22px !important;
+                box-shadow:
+                    0 28px 80px rgba(0, 0, 0, 0.8),
+                    0 0 40px rgba(168, 85, 247, 0.14),
+                    inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
                 color: #E2E8F0 !important;
                 box-sizing: border-box !important;
                 font-size: 14px !important;
                 line-height: 1.45 !important;
                 text-align: left !important;
+                position: relative !important;
+            }
+            /* Cyber grid overlay */
+            .aqd-panel::before {
+                content: "" !important;
+                position: absolute !important;
+                inset: 0 !important;
+                pointer-events: none !important;
+                background-image:
+                    linear-gradient(rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(148, 163, 184, 0.04) 1px, transparent 1px) !important;
+                background-size: 26px 26px !important;
+                border-radius: 22px !important;
+                z-index: 0 !important;
             }
             .aqd-panel * { box-sizing: border-box !important; }
+
+            /* Dark custom scrollbars */
+            .aqd-panel::-webkit-scrollbar,
+            .aqd-scroll::-webkit-scrollbar {
+                width: 6px !important;
+                height: 6px !important;
+            }
+            .aqd-panel::-webkit-scrollbar-track,
+            .aqd-scroll::-webkit-scrollbar-track {
+                background: rgba(15, 23, 42, 0.5) !important;
+                border-radius: 999px !important;
+            }
+            .aqd-panel::-webkit-scrollbar-thumb,
+            .aqd-scroll::-webkit-scrollbar-thumb {
+                background: linear-gradient(180deg, #06B6D4, #8B5CF6) !important;
+                border-radius: 999px !important;
+            }
+            .aqd-panel::-webkit-scrollbar-thumb:hover,
+            .aqd-scroll::-webkit-scrollbar-thumb:hover {
+                background: linear-gradient(180deg, #22D3EE, #C084FC) !important;
+            }
+
+            /* Header */
             .aqd-header {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: flex-start !important;
                 padding: 22px 26px 18px !important;
-                border-bottom: 1px solid rgba(148, 163, 184, 0.14) !important;
-                background: radial-gradient(ellipse at top left, rgba(56, 189, 248, 0.12), transparent 60%) !important;
+                border-bottom: 1px solid rgba(56, 189, 248, 0.14) !important;
+                position: relative !important;
+                z-index: 1 !important;
             }
             .aqd-kicker {
-                font-size: 11px !important;
-                letter-spacing: 0.12em !important;
+                display: inline-flex !important;
+                align-items: center !important;
+                gap: 7px !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 10.5px !important;
+                letter-spacing: 0.14em !important;
                 text-transform: uppercase !important;
                 color: #38BDF8 !important;
                 font-weight: 700 !important;
-                margin-bottom: 5px !important;
+                margin-bottom: 6px !important;
+            }
+            .aqd-kicker::before {
+                content: "" !important;
+                width: 8px !important;
+                height: 8px !important;
+                border-radius: 50% !important;
+                background: #00E5FF !important;
+                box-shadow: 0 0 10px #00E5FF !important;
             }
             .aqd-title {
                 margin: 0 !important;
-                font-size: 22px !important;
-                font-weight: 700 !important;
+                font-size: 23px !important;
+                font-weight: 800 !important;
                 color: #F8FAFC !important;
-                letter-spacing: -0.01em !important;
+                letter-spacing: -0.02em !important;
                 font-family: inherit !important;
+                text-shadow: 0 2px 18px rgba(56, 189, 248, 0.25) !important;
             }
             .aqd-subtitle {
                 margin-top: 4px !important;
                 font-size: 12.5px !important;
-                color: #94A3B8 !important;
+                color: #8A99B5 !important;
             }
             .aqd-header-right {
                 display: flex !important;
                 align-items: center !important;
-                gap: 12px !important;
+                gap: 10px !important;
             }
             .aqd-status-badge {
                 display: inline-flex !important;
                 align-items: center !important;
-                gap: 6px !important;
-                padding: 5px 10px !important;
+                gap: 7px !important;
+                padding: 6px 12px !important;
                 border-radius: 999px !important;
-                font-size: 11px !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 10.5px !important;
                 font-weight: 700 !important;
-                letter-spacing: 0.04em !important;
+                letter-spacing: 0.08em !important;
                 text-transform: uppercase !important;
                 background: rgba(16, 185, 129, 0.12) !important;
                 color: #34D399 !important;
-                border: 1px solid rgba(16, 185, 129, 0.3) !important;
+                border: 1px solid rgba(16, 185, 129, 0.35) !important;
+                box-shadow: 0 0 14px rgba(16, 185, 129, 0.15) !important;
             }
             .aqd-status-badge.progress {
-                background: rgba(56, 189, 248, 0.12) !important;
+                background: rgba(0, 229, 255, 0.1) !important;
                 color: #38BDF8 !important;
-                border-color: rgba(56, 189, 248, 0.3) !important;
+                border-color: rgba(0, 229, 255, 0.35) !important;
+                box-shadow: 0 0 14px rgba(0, 229, 255, 0.18) !important;
             }
             .aqd-status-dot {
                 width: 7px !important;
                 height: 7px !important;
                 border-radius: 50% !important;
                 background: currentColor !important;
-                box-shadow: 0 0 8px currentColor !important;
+                box-shadow: 0 0 10px currentColor !important;
+                animation: aqdPulse 1.8s infinite ease-in-out !important;
+            }
+            @keyframes aqdPulse {
+                0%, 100% { opacity: 1; transform: scale(1); }
+                50% { opacity: 0.45; transform: scale(0.85); }
             }
             .aqd-close {
                 width: 36px !important;
                 height: 36px !important;
-                border-radius: 10px !important;
-                border: 1px solid rgba(148, 163, 184, 0.2) !important;
-                background: rgba(30, 41, 59, 0.6) !important;
+                border-radius: 11px !important;
+                border: 1px solid rgba(148, 163, 184, 0.22) !important;
+                background: rgba(15, 23, 42, 0.7) !important;
                 color: #94A3B8 !important;
                 cursor: pointer !important;
                 display: flex !important;
@@ -1129,125 +1239,177 @@ tw-passage[tags~="l1"] tw-link:hover {
                 padding: 0 !important;
             }
             .aqd-close:hover {
-                background: rgba(51, 65, 85, 0.8) !important;
-                color: #F8FAFC !important;
+                background: rgba(239, 68, 68, 0.18) !important;
+                border-color: rgba(248, 113, 113, 0.5) !important;
+                color: #FCA5A5 !important;
             }
-            .aqd-body { padding: 22px 26px 24px !important; }
+
+            .aqd-body {
+                padding: 20px 26px 24px !important;
+                position: relative !important;
+                z-index: 1 !important;
+            }
+
+            /* KPI Bento Grid */
             .aqd-kpi-grid {
                 display: grid !important;
                 grid-template-columns: repeat(4, 1fr) !important;
-                gap: 12px !important;
+                gap: 14px !important;
                 margin-bottom: 20px !important;
             }
             .aqd-kpi {
-                background: rgba(30, 41, 59, 0.55) !important;
-                border: 1px solid rgba(148, 163, 184, 0.15) !important;
-                border-radius: 14px !important;
-                padding: 15px 16px !important;
+                position: relative !important;
+                background:
+                    radial-gradient(circle at 0% 0%, rgba(255, 255, 255, 0.05), transparent 45%),
+                    rgba(12, 19, 36, 0.78) !important;
+                border: 1px solid rgba(148, 163, 184, 0.16) !important;
+                border-radius: 16px !important;
+                padding: 16px 16px 14px !important;
+                overflow: hidden !important;
+                transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease !important;
+            }
+            .aqd-kpi::before {
+                content: "" !important;
+                position: absolute !important;
+                top: 0 !important;
+                left: 0 !important;
+                right: 0 !important;
+                height: 2px !important;
+                background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.7), transparent) !important;
+            }
+            .aqd-kpi:hover {
+                transform: translateY(-2px) !important;
+                border-color: rgba(56, 189, 248, 0.35) !important;
+                box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 18px rgba(56, 189, 248, 0.12) !important;
             }
             .aqd-kpi-label {
                 display: flex !important;
                 align-items: center !important;
-                gap: 6px !important;
-                font-size: 10.5px !important;
+                gap: 7px !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 10px !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.08em !important;
-                color: #94A3B8 !important;
-                font-weight: 600 !important;
-                margin-bottom: 8px !important;
+                letter-spacing: 0.1em !important;
+                color: #8A99B5 !important;
+                font-weight: 700 !important;
+                margin-bottom: 10px !important;
             }
             .aqd-kpi-value {
-                font-size: 25px !important;
-                font-weight: 700 !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 26px !important;
+                font-weight: 800 !important;
                 color: #F8FAFC !important;
                 font-variant-numeric: tabular-nums !important;
                 line-height: 1.1 !important;
+                letter-spacing: -0.02em !important;
             }
-            .aqd-kpi-value.blue { color: #38BDF8 !important; }
-            .aqd-kpi-value.green { color: #34D399 !important; }
-            .aqd-kpi-value.red { color: #F87171 !important; }
-            .aqd-kpi-value.amber { color: #FBBF24 !important; }
+            .aqd-kpi-value.blue {
+                color: #38BDF8 !important;
+                text-shadow: 0 0 18px rgba(56, 189, 248, 0.45) !important;
+            }
+            .aqd-kpi-value.green {
+                color: #34D399 !important;
+                text-shadow: 0 0 18px rgba(52, 211, 153, 0.45) !important;
+            }
+            .aqd-kpi-value.red {
+                color: #FB7185 !important;
+                text-shadow: 0 0 18px rgba(251, 113, 133, 0.45) !important;
+            }
+            .aqd-kpi-value.amber {
+                color: #FBBF24 !important;
+                text-shadow: 0 0 18px rgba(251, 191, 36, 0.45) !important;
+            }
             .aqd-kpi-sub {
-                margin-top: 6px !important;
+                margin-top: 7px !important;
                 font-size: 11.5px !important;
-                color: #64748B !important;
+                color: #6E7D99 !important;
             }
+
+            /* Progress */
             .aqd-progress-box {
-                background: rgba(30, 41, 59, 0.45) !important;
-                border: 1px solid rgba(148, 163, 184, 0.14) !important;
-                border-radius: 14px !important;
-                padding: 15px 18px !important;
-                margin-bottom: 20px !important;
+                background:
+                    linear-gradient(180deg, rgba(15, 23, 42, 0.72), rgba(10, 16, 30, 0.72)) !important;
+                border: 1px solid rgba(148, 163, 184, 0.16) !important;
+                border-radius: 16px !important;
+                padding: 16px 18px !important;
+                margin-bottom: 18px !important;
             }
             .aqd-progress-top {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
-                margin-bottom: 9px !important;
+                margin-bottom: 10px !important;
             }
             .aqd-progress-title {
                 font-size: 12px !important;
-                font-weight: 600 !important;
+                font-weight: 700 !important;
                 color: #CBD5E1 !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.06em !important;
+                letter-spacing: 0.08em !important;
             }
             .aqd-progress-pct {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
                 font-size: 13px !important;
-                font-weight: 700 !important;
+                font-weight: 800 !important;
                 color: #38BDF8 !important;
                 font-variant-numeric: tabular-nums !important;
+                text-shadow: 0 0 12px rgba(56, 189, 248, 0.4) !important;
             }
             .aqd-progress-track {
-                height: 8px !important;
-                background: #1E293B !important;
+                height: 9px !important;
+                background: #0B1222 !important;
+                border: 1px solid rgba(148, 163, 184, 0.14) !important;
                 border-radius: 999px !important;
                 overflow: hidden !important;
+                box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6) !important;
             }
             .aqd-progress-fill {
                 height: 100% !important;
                 border-radius: 999px !important;
-                background: linear-gradient(90deg, #0EA5E9, #38BDF8, #34D399) !important;
-                box-shadow: 0 0 12px rgba(56, 189, 248, 0.45) !important;
+                background: linear-gradient(90deg, #06B6D4 0%, #3B82F6 45%, #A855F7 80%, #EC4899 100%) !important;
+                box-shadow: 0 0 16px rgba(56, 189, 248, 0.65) !important;
                 transition: width 0.35s ease !important;
             }
+
+            /* Columns */
             .aqd-columns {
                 display: grid !important;
                 grid-template-columns: 1fr 1fr !important;
                 gap: 16px !important;
-                margin-bottom: 20px !important;
+                margin-bottom: 18px !important;
             }
             .aqd-section {
-                background: rgba(15, 23, 42, 0.6) !important;
-                border: 1px solid rgba(148, 163, 184, 0.14) !important;
-                border-radius: 14px !important;
+                background: rgba(8, 13, 26, 0.78) !important;
+                border: 1px solid rgba(148, 163, 184, 0.15) !important;
+                border-radius: 16px !important;
                 padding: 15px 16px !important;
-                min-height: 150px !important;
+                min-height: 170px !important;
             }
             .aqd-section-title {
                 display: flex !important;
                 align-items: center !important;
-                gap: 7px !important;
-                font-size: 11.5px !important;
+                gap: 8px !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 11px !important;
                 font-weight: 700 !important;
                 text-transform: uppercase !important;
-                letter-spacing: 0.08em !important;
-                color: #94A3B8 !important;
+                letter-spacing: 0.1em !important;
+                color: #8A99B5 !important;
                 margin-bottom: 12px !important;
-                padding-bottom: 8px !important;
+                padding-bottom: 9px !important;
                 border-bottom: 1px solid rgba(148, 163, 184, 0.12) !important;
             }
             .aqd-scroll {
                 max-height: 185px !important;
                 overflow-y: auto !important;
-                padding-right: 4px !important;
+                padding-right: 6px !important;
             }
             .aqd-error-row {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
-                padding: 7px 0 !important;
-                border-bottom: 1px solid rgba(148, 163, 184, 0.09) !important;
+                padding: 8px 0 !important;
+                border-bottom: 1px solid rgba(148, 163, 184, 0.08) !important;
                 font-size: 12.5px !important;
                 color: #E2E8F0 !important;
                 gap: 10px !important;
@@ -1255,13 +1417,15 @@ tw-passage[tags~="l1"] tw-link:hover {
             .aqd-error-row:last-child { border-bottom: none !important; }
             .aqd-error-count {
                 background: rgba(239, 68, 68, 0.16) !important;
-                color: #F87171 !important;
-                border: 1px solid rgba(239, 68, 68, 0.35) !important;
-                padding: 2px 8px !important;
+                color: #FB7185 !important;
+                border: 1px solid rgba(251, 113, 133, 0.4) !important;
+                padding: 2px 9px !important;
                 border-radius: 999px !important;
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
                 font-size: 11px !important;
                 font-weight: 700 !important;
                 white-space: nowrap !important;
+                box-shadow: 0 0 10px rgba(251, 113, 133, 0.15) !important;
             }
             .aqd-ok-box {
                 display: flex !important;
@@ -1269,8 +1433,8 @@ tw-passage[tags~="l1"] tw-link:hover {
                 gap: 10px !important;
                 color: #34D399 !important;
                 background: rgba(16, 185, 129, 0.08) !important;
-                border: 1px solid rgba(16, 185, 129, 0.22) !important;
-                border-radius: 10px !important;
+                border: 1px solid rgba(16, 185, 129, 0.25) !important;
+                border-radius: 12px !important;
                 padding: 12px 14px !important;
                 font-size: 12.5px !important;
                 font-weight: 500 !important;
@@ -1279,10 +1443,15 @@ tw-passage[tags~="l1"] tw-link:hover {
                 display: flex !important;
                 justify-content: space-between !important;
                 align-items: center !important;
-                padding: 6px 0 !important;
-                border-bottom: 1px solid rgba(148, 163, 184, 0.09) !important;
+                padding: 6px 4px !important;
+                border-bottom: 1px solid rgba(148, 163, 184, 0.07) !important;
                 font-size: 12px !important;
                 gap: 10px !important;
+                border-radius: 6px !important;
+                transition: background 0.12s ease !important;
+            }
+            .aqd-log-row:hover {
+                background: rgba(56, 189, 248, 0.06) !important;
             }
             .aqd-log-row:last-child { border-bottom: none !important; }
             .aqd-log-left {
@@ -1292,15 +1461,15 @@ tw-passage[tags~="l1"] tw-link:hover {
                 min-width: 0 !important;
             }
             .aqd-log-dot {
-                width: 7px !important;
-                height: 7px !important;
+                width: 8px !important;
+                height: 8px !important;
                 border-radius: 50% !important;
                 flex-shrink: 0 !important;
             }
-            .aqd-dot-correct { background: #34D399 !important; }
-            .aqd-dot-error { background: #F87171 !important; }
-            .aqd-dot-question { background: #38BDF8 !important; }
-            .aqd-dot-explain { background: #FBBF24 !important; }
+            .aqd-dot-correct { background: #34D399 !important; box-shadow: 0 0 8px #34D399 !important; }
+            .aqd-dot-error { background: #FB7185 !important; box-shadow: 0 0 8px #FB7185 !important; }
+            .aqd-dot-question { background: #38BDF8 !important; box-shadow: 0 0 8px #38BDF8 !important; }
+            .aqd-dot-explain { background: #FBBF24 !important; box-shadow: 0 0 8px #FBBF24 !important; }
             .aqd-dot-info { background: #64748B !important; }
             .aqd-log-name {
                 color: #CBD5E1 !important;
@@ -1309,11 +1478,14 @@ tw-passage[tags~="l1"] tw-link:hover {
                 text-overflow: ellipsis !important;
             }
             .aqd-log-time {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
                 color: #64748B !important;
                 font-size: 11px !important;
                 font-variant-numeric: tabular-nums !important;
                 white-space: nowrap !important;
             }
+
+            /* Footer */
             .aqd-footer {
                 display: flex !important;
                 justify-content: space-between !important;
@@ -1323,30 +1495,45 @@ tw-passage[tags~="l1"] tw-link:hover {
                 border-top: 1px solid rgba(148, 163, 184, 0.14) !important;
                 flex-wrap: wrap !important;
             }
-            .aqd-meta { font-size: 12px !important; color: #64748B !important; }
-            .aqd-actions { display: flex !important; gap: 8px !important; flex-wrap: wrap !important; }
+            .aqd-meta {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+                font-size: 11.5px !important;
+                color: #64748B !important;
+            }
+            .aqd-actions { display: flex !important; gap: 10px !important; flex-wrap: wrap !important; }
             .aqd-btn {
                 display: inline-flex !important;
                 align-items: center !important;
-                gap: 6px !important;
-                padding: 8px 13px !important;
-                border-radius: 9px !important;
+                gap: 7px !important;
+                padding: 9px 15px !important;
+                border-radius: 11px !important;
                 font-size: 12px !important;
-                font-weight: 600 !important;
+                font-weight: 700 !important;
                 cursor: pointer !important;
-                transition: all 0.15s ease !important;
+                transition: all 0.16s ease !important;
                 font-family: inherit !important;
-                border: 1px solid rgba(148, 163, 184, 0.25) !important;
-                background: rgba(30, 41, 59, 0.7) !important;
-                color: #CBD5E1 !important;
+                border: 1px solid rgba(56, 189, 248, 0.35) !important;
+                background: linear-gradient(180deg, rgba(19, 32, 59, 0.9), rgba(10, 18, 35, 0.9)) !important;
+                color: #BAE6FD !important;
+                box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35) !important;
             }
-            .aqd-btn:hover { background: rgba(51, 65, 85, 0.9) !important; color: #F8FAFC !important; }
+            .aqd-btn:hover {
+                border-color: rgba(0, 229, 255, 0.8) !important;
+                color: #FFFFFF !important;
+                box-shadow: 0 0 18px rgba(0, 229, 255, 0.3) !important;
+                transform: translateY(-1px) !important;
+            }
             .aqd-btn-danger {
-                border-color: rgba(239, 68, 68, 0.35) !important;
-                color: #F87171 !important;
-                background: rgba(239, 68, 68, 0.08) !important;
+                border-color: rgba(251, 113, 133, 0.4) !important;
+                color: #FDA4AF !important;
+                background: linear-gradient(180deg, rgba(76, 5, 25, 0.55), rgba(35, 5, 15, 0.7)) !important;
             }
-            .aqd-btn-danger:hover { background: rgba(239, 68, 68, 0.2) !important; color: #FCA5A5 !important; }
+            .aqd-btn-danger:hover {
+                border-color: rgba(251, 113, 133, 0.9) !important;
+                color: #FFE4E6 !important;
+                box-shadow: 0 0 18px rgba(251, 113, 133, 0.35) !important;
+            }
+
             @media (max-width: 680px) {
                 .aqd-kpi-grid { grid-template-columns: repeat(2, 1fr) !important; }
                 .aqd-columns { grid-template-columns: 1fr !important; }
@@ -1378,8 +1565,8 @@ tw-passage[tags~="l1"] tw-link:hover {
             <div class="aqd-panel">
                 <div class="aqd-header">
                     <div>
-                        <div class="aqd-kicker">Телеметрия / Отчёт по диагностике</div>
-                        <h2 class="aqd-title">Протокол прохождения квеста</h2>
+                        <div class="aqd-kicker">DevConsole · Telemetry HUD</div>
+                        <h2 class="aqd-title">Протокол отладки приложения</h2>
                         <div class="aqd-subtitle">Дисциплина: «Основы программирования»</div>
                     </div>
                     <div class="aqd-header-right">
@@ -1464,7 +1651,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             errorsHtml = `<div class="aqd-ok-box">${ICONS.check}<span>Ошибок не зафиксировано — все решения приняты корректно.</span></div>`;
         } else {
             errorsHtml = '<div class="aqd-scroll">' + sortedErrors.map(([n, c]) =>
-                `<div class="aqd-error-row"><span>${n}</span><span class="aqd-error-count">${c} раз</span></div>`
+                `<div class="aqd-error-row"><span>${n}</span><span class="aqd-error-count">${c}×</span></div>`
             ).join('') + '</div>';
         }
 
@@ -1491,7 +1678,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 <div class="aqd-kpi">
                     <div class="aqd-kpi-label">${ICONS.clock} Время в системе</div>
                     <div class="aqd-kpi-value blue">${formatDuration(totalTime)}</div>
-                    <div class="aqd-kpi-sub">Таймер на паузе при открытом отчёте</div>
+                    <div class="aqd-kpi-sub">Пауза при открытом отчёте</div>
                 </div>
                 <div class="aqd-kpi">
                     <div class="aqd-kpi-label">${ICONS.target} Точность решений</div>
@@ -1533,7 +1720,7 @@ tw-passage[tags~="l1"] tw-link:hover {
 
             <div class="aqd-footer">
                 <div class="aqd-meta">
-                    Сессий: ${stats.sessions || 1} &nbsp;·&nbsp; Попыток ответов: ${stats.questionAttempts || 0} &nbsp;·&nbsp; Заходов: ${stats.runs || 1}
+                    Сессий: ${stats.sessions || 1} · Попыток: ${stats.questionAttempts || 0} · Заходов: ${stats.runs || 1}
                 </div>
                 <div class="aqd-actions">
                     <button class="aqd-btn" id="aqd-copy">${ICONS.download} Скопировать отчёт</button>
@@ -1546,7 +1733,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             resetBtn.onclick = () => {
                 if (confirm('Сбросить всю статистику прохождения?')) {
                     safeRemove(STORAGE_KEY);
-                    safeSessionSet('prog_aqd_auto_opened_v1', '');
+                    safeSessionSet('prog_aqd_auto_opened_v2', '');
                     location.reload();
                 }
             };
@@ -1602,6 +1789,7 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         setInterval(() => {
             recordPassage();
+            cleanErrorLinks();
             const o = document.getElementById('aqd-overlay');
             if (o && o.classList.contains('aqd-open')) updateDashboardUI();
         }, 500);
@@ -1610,8 +1798,8 @@ tw-passage[tags~="l1"] tw-link:hover {
             if (!isPaused) closeCurrentPassage();
         });
 
-        setTimeout(recordPassage, 250);
-        setTimeout(recordPassage, 800);
+        setTimeout(() => { recordPassage(); cleanErrorLinks(); }, 250);
+        setTimeout(() => { recordPassage(); cleanErrorLinks(); }, 800);
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
