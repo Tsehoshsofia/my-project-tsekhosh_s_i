@@ -709,11 +709,15 @@ tw-passage[tags~="l1"] tw-link:hover {
 (function() {
     'use strict';
 
-    if (window.__aqdLoadedV4) return;
-    window.__aqdLoadedV4 = true;
+    if (window.__aqdLoadedV5) return;
+    window.__aqdLoadedV5 = true;
 
-    const STORAGE_KEY = 'prog_quest_telemetry_v4';
-    const THEME_KEY = 'prog_aqd_theme_v4';
+    // Новый ключ + очистка сбитых данных прошлых версий
+    const STORAGE_KEY = 'prog_quest_telemetry_v5';
+    const THEME_KEY = 'prog_aqd_theme_v5';
+    ['prog_quest_telemetry_v1', 'prog_quest_telemetry_v2', 'prog_quest_telemetry_v3', 'prog_quest_telemetry_v4']
+        .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+
     let TOTAL_QUESTIONS = 16;
 
     const defaultAnalytics = () => ({
@@ -746,7 +750,9 @@ tw-passage[tags~="l1"] tw-link:hover {
     let uiCreated = false;
     let recordTimer = null;
     let lastWasStart = false;
-    let pendingClick = null;
+    let lastDomSignature = '';
+    let passageHistory = [];
+    let pendingNav = null;
 
     // ---------- Safe storage ----------
     function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
@@ -794,6 +800,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         lastQuestionPassage = null;
         currentStart = null;
         isPaused = false;
+        passageHistory = [];
     }
 
     function archiveAndStartNewRun() {
@@ -810,7 +817,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         resetCurrentRun();
     }
 
-    // ---------- Passage map & parsing ----------
+    // ---------- Text & link parsing ----------
     function normalizeText(t) {
         return (t || '')
             .replace(/<[^>]+>/g, ' ')
@@ -820,6 +827,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             .replace(/\[\[[^\]]*?->\s*([^\]]+)\]\]/g, ' ')
             .replace(/\[\[([^\]|]+?)\|([^\]]+)\]\]/g, ' ')
             .replace(/\[\[([^\]]+)\]\]/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
             .replace(/\s+/g, ' ')
             .trim();
     }
@@ -862,32 +870,37 @@ tw-passage[tags~="l1"] tw-link:hover {
         if (qCount > 0) TOTAL_QUESTIONS = qCount;
     }
 
-    function resolveTargetFromClick(pending, domText, domTags) {
-        if (!pending || !pending.passage) return '';
-        const src = passageMap[pending.passage];
-        if (!src || !src.links || !src.links.length) return '';
-
-        const candidates = src.links.filter(l => {
-            const normL = normalizeText(l.label);
-            return normL === normalizeText(pending.label);
-        });
-
-        if (candidates.length === 1) return candidates[0].target;
-
-        if (candidates.length > 1) {
-            // Уточняем по тегам/DOM-признакам
-            for (const c of candidates) {
-                const p = passageMap[c.target];
-                if (!p) continue;
-                if (domTags.includes('l4') && p.tags.includes('l4')) return c.target;
-                if (domTags.includes('l3') && p.tags.includes('l3')) return c.target;
-                if (domTags.includes('l15') && p.tags.includes('l15')) return c.target;
-                if (domTags.includes('l2') && p.tags.includes('l2')) return c.target;
-                if (domTags.includes('sit') && p.tags.includes('sit')) return c.target;
+    function getDomPureText(root) {
+        if (!root) return '';
+        let out = '';
+        function walk(node) {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                out += ' ' + (node.nodeValue || '');
+                return;
             }
-            return candidates[0].target;
+            if (node.nodeType !== 1) return;
+            const tag = (node.tagName || '').toLowerCase();
+            if (tag === 'tw-link' || tag === 'a' || tag === 'img' || tag === 'video' ||
+                tag === 'source' || tag === 'svg' || tag === 'button' || tag === 'style' || tag === 'script') {
+                return;
+            }
+            for (let i = 0; i < node.childNodes.length; i++) walk(node.childNodes[i]);
         }
-        return '';
+        walk(root);
+        return normalizeText(out);
+    }
+
+    function getDomLinkLabels(el) {
+        const labels = [];
+        if (!el) return labels;
+        el.querySelectorAll('tw-link, a').forEach(a => {
+            if (a.closest('#aqd-overlay') || a.closest('#aqd-fab')) return;
+            const orig = a.getAttribute('data-aqd-orig-text');
+            const txt = (orig !== null ? orig : (a.textContent || '')).trim();
+            if (txt) labels.push(normalizeText(txt));
+        });
+        return labels;
     }
 
     function resolveCurrentPassage() {
@@ -897,27 +910,35 @@ tw-passage[tags~="l1"] tw-link:hover {
         if (!el) return null;
 
         const domText = normalizeText(el.innerText || el.textContent || '');
-        const domTags = ((passageEl && passageEl.getAttribute('tags')) || '') + ' ' +
-                        ((storyEl && storyEl.getAttribute('tags')) || '');
-        const tagsFromDom = domTags.split(/\s+/).filter(Boolean);
+        const domPureText = getDomPureText(el);
+        const domTagsStr = ((passageEl && passageEl.getAttribute('tags')) || '') + ' ' +
+                           ((storyEl && storyEl.getAttribute('tags')) || '');
+        const tagsFromDom = domTagsStr.split(/\s+/).filter(Boolean);
+        const domLinkLabels = getDomLinkLabels(el);
+        const headingEl = el.querySelector('h1, h2, h3');
+        const heading = headingEl ? normalizeText(headingEl.innerText || headingEl.textContent || '') : '';
 
-        // Собираем тексты ссылок из DOM (оригинальные, до очистки)
-        const domLinkLabels = [];
-        el.querySelectorAll('tw-link, a').forEach(a => {
-            const orig = a.getAttribute('data-aqd-orig-text');
-            if (orig) domLinkLabels.push(normalizeText(orig));
-            domLinkLabels.push(normalizeText(a.textContent || ''));
-        });
+        // Игнорируем пустой переходный кадр
+        if (!domText && !domLinkLabels.length && !heading) return null;
+
+        const signature = heading + '|' + tagsFromDom.join(',') + '|' + domText;
 
         let name = '';
 
-        // 1. Из клика пользователя (самый надёжный способ)
-        if (pendingClick) {
-            const fromClick = resolveTargetFromClick(pendingClick, domText, tagsFromDom);
-            if (fromClick) name = fromClick;
+        // 1. Если был клик и DOM уже сменился — берём точное имя цели из карты ссылок
+        if (pendingNav && pendingNav.ts && (Date.now() - pendingNav.ts < 6000)) {
+            const domChanged = signature !== lastDomSignature;
+            if (domChanged) {
+                if (pendingNav.target) {
+                    name = pendingNav.target;
+                }
+            } else {
+                // DOM ещё не обновился — ждём
+                return null;
+            }
         }
 
-        // 2. window.State.passage, если доступно
+        // 2. window.State.passage
         if (!name) {
             try {
                 if (window.State && typeof window.State.passage === 'string' && window.State.passage) {
@@ -931,47 +952,80 @@ tw-passage[tags~="l1"] tw-link:hover {
             name = passageEl.getAttribute('name') || '';
         }
 
-        // 4. Сопоставление по ссылкам и тексту
+        // 4. Если это экран ошибки l4 — уникально определяем по оригинальной подписи ссылки "Пояснение не верного ответа 1А"
+        if (!name && (tagsFromDom.includes('l4') || !!el.querySelector('.error-word') || /^Не\s*верно\b/i.test(domText))) {
+            const candidates = Object.values(passageMap).filter(p => p.tags.includes('l4') && p.links && p.links.length);
+            for (const c of candidates) {
+                const hit = c.links.some(l => domLinkLabels.includes(normalizeText(l.label)));
+                if (hit) {
+                    name = c.name;
+                    break;
+                }
+            }
+        }
+
+        // 5. Сопоставление по чистому тексту (без ссылок), заголовку и ссылкам
         if (!name) {
             const candidates = Object.values(passageMap);
             let best = null;
             let bestScore = 0;
+
             candidates.forEach(p => {
                 let score = 0;
-                // Совпадение ссылок
+
+                // Заголовок h2/h3
+                if (heading) {
+                    if (p.cleanText === heading) score += 4000;
+                    else if (p.cleanText.includes(heading)) score += 2000;
+                }
+
+                // Чистый текст без ссылок
+                if (p.cleanText && domPureText) {
+                    if (p.cleanText === domPureText) score += 8000;
+                    else if (p.cleanText.length > 15 && domPureText.includes(p.cleanText)) {
+                        score += 1000 + p.cleanText.length * 3;
+                    } else if (domPureText.length > 15 && p.cleanText.includes(domPureText)) {
+                        score += 1000 + domPureText.length * 3;
+                    } else {
+                        // Частичное пересечение по началу/концу
+                        const a = p.cleanText.slice(0, 30);
+                        const b = domPureText.slice(0, 30);
+                        if (a && b && (a === b || p.cleanText.includes(b) || domPureText.includes(a))) {
+                            score += 500;
+                        }
+                    }
+                }
+
+                // Пересечение текстов ссылок
                 if (p.links && p.links.length && domLinkLabels.length) {
                     let overlap = 0;
                     p.links.forEach(pl => {
-                        const nl = normalizeText(pl.label);
-                        if (domLinkLabels.includes(nl)) overlap++;
+                        if (domLinkLabels.includes(normalizeText(pl.label))) overlap++;
                     });
-                    score += overlap * 500;
+                    score += overlap * 1200;
                 }
-                // Совпадение тегов
+
+                // Пересечение тегов
                 if (tagsFromDom.length) {
                     let tagOverlap = 0;
                     p.tags.forEach(t => { if (tagsFromDom.includes(t)) tagOverlap++; });
-                    score += tagOverlap * 50;
+                    score += tagOverlap * 150;
                 }
-                // Совпадение текста
-                if (p.cleanText && domText) {
-                    if (p.cleanText === domText) score += 1000;
-                    else if (domText.includes(p.cleanText) && p.cleanText.length > 10) score += p.cleanText.length;
-                    else if (p.cleanText.includes(domText) && domText.length > 10) score += domText.length;
-                }
+
                 if (score > bestScore) {
                     bestScore = score;
                     best = p;
                 }
             });
-            if (best && bestScore >= 50) name = best.name;
+
+            if (best && bestScore >= 500) {
+                name = best.name;
+            }
         }
 
-        // 5. Заголовок / фолбэк
+        // 6. Фолбэк
         if (!name) {
-            const hEl = el.querySelector('h1, h2, h3');
-            const h = hEl ? (hEl.innerText || '').trim() : '';
-            name = h || domText.slice(0, 50) || 'Экран';
+            name = heading || domText.slice(0, 50) || 'Экран';
         }
 
         const mapped = passageMap[name];
@@ -993,7 +1047,11 @@ tw-passage[tags~="l1"] tw-link:hover {
         const isFinal = tags.includes('sit_final') ||
                         /Финал|Напутствие|Квест завершён/i.test(name + ' ' + domText);
 
-        return { name, tags, domText, hasSuccess, hasError, isExplanation, isQuestion, isSituation, isStart, isFinal };
+        return {
+            name, tags, domText, domPureText, domLinkLabels, heading,
+            hasSuccess, hasError, isExplanation, isQuestion, isSituation, isStart, isFinal,
+            signature
+        };
     }
 
     function extractErrorContext(sourceName, errorPassageName, overrideChosenLabel) {
@@ -1041,7 +1099,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         });
 
-        // Пояснение берём из конкретного l4 -> l15
+        // Пояснение берём строго из конкретного l4 -> l15
         let recommendation = '';
         const errP = passageMap[errorPassageName];
         if (errP && errP.links && errP.links.length) {
@@ -1053,6 +1111,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 recommendation = passageMap[expLink.target].cleanText || '';
             }
         }
+        // Если с ошибки нет ссылки на l15, пробуем с правильного ответа
         if (!recommendation && firstCorrectTarget && passageMap[firstCorrectTarget]) {
             const cLinks = passageMap[firstCorrectTarget].links || [];
             const expLink = cLinks.find(l => {
@@ -1095,10 +1154,11 @@ tw-passage[tags~="l1"] tw-link:hover {
         const ep = stats.analytics.byErrorPassage[keyErr];
         ep.count = (ep.count || 0) + 1;
         ep.lastAt = now;
-        if (!ep.questionText && ctx.questionText) ep.questionText = ctx.questionText;
-        if (!ep.chosenAnswer && ctx.chosenAnswer) ep.chosenAnswer = ctx.chosenAnswer;
-        if ((!ep.correctAnswers || !ep.correctAnswers.length) && ctx.correctAnswers.length) ep.correctAnswers = ctx.correctAnswers;
-        if (!ep.recommendation && ctx.recommendation) ep.recommendation = ctx.recommendation;
+        if (ctx.questionText) ep.questionText = ctx.questionText;
+        if (ctx.chosenAnswer) ep.chosenAnswer = ctx.chosenAnswer;
+        if (ctx.correctAnswers && ctx.correctAnswers.length) ep.correctAnswers = ctx.correctAnswers;
+        if (ctx.recommendation) ep.recommendation = ctx.recommendation;
+        ep.questionTitle = ctx.questionTitle;
 
         const qKey = ctx.questionPassage || 'Неизвестное задание';
         if (!stats.analytics.byQuestion[qKey]) {
@@ -1115,15 +1175,17 @@ tw-passage[tags~="l1"] tw-link:hover {
         qa.wrong = (qa.wrong || 0) + 1;
         const ansKey = ctx.chosenAnswer || errorPassageName;
         qa.wrongByAnswer[ansKey] = (qa.wrongByAnswer[ansKey] || 0) + 1;
-        if (!qa.questionText && ctx.questionText) qa.questionText = ctx.questionText;
-        if ((!qa.correctAnswers || !qa.correctAnswers.length) && ctx.correctAnswers.length) qa.correctAnswers = ctx.correctAnswers;
-        if (!qa.recommendation && ctx.recommendation) qa.recommendation = ctx.recommendation;
+        if (ctx.questionText) qa.questionText = ctx.questionText;
+        if (ctx.correctAnswers && ctx.correctAnswers.length) qa.correctAnswers = ctx.correctAnswers;
+        if (ctx.recommendation) qa.recommendation = ctx.recommendation;
+        qa.title = ctx.questionTitle || cleanPassageTitle(qKey);
     }
 
     function cleanErrorLinks() {
         const links = document.querySelectorAll('tw-link, tw-link.visited');
         for (let i = 0; i < links.length; i++) {
             const link = links[i];
+            if (link.closest('#aqd-overlay') || link.closest('#aqd-fab')) continue;
             if (link.getAttribute('data-aqd-orig-text') === null) {
                 link.setAttribute('data-aqd-orig-text', (link.textContent || '').trim());
             }
@@ -1174,13 +1236,16 @@ tw-passage[tags~="l1"] tw-link:hover {
         const info = resolveCurrentPassage();
         if (!info) return;
 
-        updateFabPosition(info.isStart);
-
-        if (info.name === currentPassageName) return;
+        if (info.name === currentPassageName && info.signature === lastDomSignature) {
+            updateFabPosition(info.isStart);
+            return;
+        }
 
         const prevPassage = currentPassageName;
-        const clickInfo = pendingClick;
-        pendingClick = null;
+        const navCtx = pendingNav;
+        pendingNav = null;
+
+        updateFabPosition(info.isStart);
 
         if (lastWasStart && !info.isStart && stats.completed) {
             archiveAndStartNewRun();
@@ -1189,7 +1254,11 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         closeCurrentPassage();
         currentPassageName = info.name;
+        lastDomSignature = info.signature;
         lastWasStart = info.isStart;
+
+        passageHistory.push(info.name);
+        if (passageHistory.length > 100) passageHistory = passageHistory.slice(-100);
 
         if (info.isStart) {
             lastQuestionPassage = null;
@@ -1206,11 +1275,16 @@ tw-passage[tags~="l1"] tw-link:hover {
         if (info.hasError) {
             stats.wrong = (stats.wrong || 0) + 1;
 
-            const sourceName = (clickInfo && clickInfo.questionPassage && passageMap[clickInfo.questionPassage] && passageMap[clickInfo.questionPassage].tags.includes('l2'))
-                ? clickInfo.questionPassage
-                : ((prevPassage && passageMap[prevPassage] && passageMap[prevPassage].tags.includes('l2')) ? prevPassage : lastQuestionPassage);
+            let sourceName = '';
+            if (navCtx && navCtx.questionPassage && passageMap[navCtx.questionPassage] && passageMap[navCtx.questionPassage].tags.includes('l2')) {
+                sourceName = navCtx.questionPassage;
+            } else if (prevPassage && passageMap[prevPassage] && passageMap[prevPassage].tags.includes('l2')) {
+                sourceName = prevPassage;
+            } else {
+                sourceName = lastQuestionPassage;
+            }
 
-            const chosenLabel = (clickInfo && clickInfo.label) ? clickInfo.label : '';
+            const chosenLabel = (navCtx && navCtx.label) ? navCtx.label : '';
             const ctx = extractErrorContext(sourceName, info.name, chosenLabel);
 
             stats.errors.push({
@@ -1248,8 +1322,8 @@ tw-passage[tags~="l1"] tw-link:hover {
         saveStats();
         refreshIfOpen();
 
-        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v4')) {
-            safeSessionSet('prog_aqd_auto_opened_v4', '1');
+        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v5')) {
+            safeSessionSet('prog_aqd_auto_opened_v5', '1');
             setTimeout(openDashboard, 450);
         }
     }
@@ -1259,7 +1333,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         recordTimer = setTimeout(() => {
             recordPassage();
             cleanErrorLinks();
-        }, delay || 140);
+        }, delay || 120);
     }
 
     // ---------- SVG icons ----------
@@ -1272,6 +1346,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>',
         layers: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>',
         download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>',
+        file: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>',
         sun: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>',
         moon: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>'
     };
@@ -1294,8 +1369,7 @@ tw-passage[tags~="l1"] tw-link:hover {
     }
 
     function toggleTheme() {
-        const cur = getTheme();
-        applyTheme(cur === 'dark' ? 'light' : 'dark');
+        applyTheme(getTheme() === 'dark' ? 'light' : 'dark');
     }
 
     // ---------- Styles ----------
@@ -1323,7 +1397,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, bottom 0.22s ease !important;
                 padding: 0 !important;
                 line-height: 1 !important;
-                font-family: "Inter", "Segoe UI", Arial, sans-serif !important;
             }
             .aqd-fab.aqd-fab-start {
                 top: auto !important;
@@ -1343,13 +1416,12 @@ tw-passage[tags~="l1"] tw-link:hover {
                 display: none !important;
                 align-items: center !important;
                 justify-content: center !important;
-                padding: 20px !important;
+                padding: 16px !important;
                 box-sizing: border-box !important;
                 font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif !important;
             }
             .aqd-overlay.aqd-open { display: flex !important; }
 
-            /* ===== DARK THEME (строгий BI-стиль) ===== */
             .aqd-overlay[data-aqd-theme="dark"] {
                 background: rgba(5, 10, 20, 0.82) !important;
                 backdrop-filter: blur(6px) !important;
@@ -1380,7 +1452,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 --shadow-panel: 0 24px 60px rgba(0, 0, 0, 0.65);
             }
 
-            /* ===== LIGHT THEME (серьёзная светлая аналитика, чёрный текст) ===== */
             .aqd-overlay[data-aqd-theme="light"] {
                 background: rgba(15, 23, 42, 0.45) !important;
                 --bg-panel: #F8FAFC;
@@ -1409,7 +1480,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 --shadow-panel: 0 20px 50px rgba(15, 23, 42, 0.25);
             }
 
-            /* Принудительный гротеск внутри дашборда (перебиваем Twine Times New Roman) */
+            /* Принудительный гротеск и сброс Times New Roman от Twine */
             .aqd-overlay, .aqd-overlay * {
                 font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif !important;
                 box-sizing: border-box !important;
@@ -1450,7 +1521,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 border-radius: 999px !important;
             }
 
-            /* Sticky header with always-visible close button */
             .aqd-header {
                 position: sticky !important;
                 top: 0 !important;
@@ -1558,7 +1628,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 padding: 18px 24px 22px !important;
             }
 
-            /* KPI */
             .aqd-kpi-grid {
                 display: grid !important;
                 grid-template-columns: repeat(4, 1fr) !important;
@@ -1570,10 +1639,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 border: 1px solid var(--border) !important;
                 border-radius: 10px !important;
                 padding: 14px 16px !important;
-                transition: border-color 0.15s ease !important;
-            }
-            .aqd-kpi:hover {
-                border-color: var(--border-strong) !important;
             }
             .aqd-kpi-label {
                 display: flex !important;
@@ -1605,7 +1670,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 font-weight: 500 !important;
             }
 
-            /* Progress */
             .aqd-progress-box {
                 background: var(--bg-card) !important;
                 border: 1px solid var(--border) !important;
@@ -1644,11 +1708,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 background: var(--accent-strong) !important;
                 transition: width 0.3s ease !important;
             }
-            .aqd-overlay[data-aqd-theme="dark"] .aqd-progress-fill {
-                background: linear-gradient(90deg, #0284C7, #38BDF8) !important;
-            }
 
-            /* Columns */
             .aqd-columns {
                 display: grid !important;
                 grid-template-columns: 1.15fr 0.85fr !important;
@@ -1682,12 +1742,11 @@ tw-passage[tags~="l1"] tw-link:hover {
                 gap: 7px !important;
             }
             .aqd-scroll {
-                max-height: 320px !important;
+                max-height: 340px !important;
                 overflow-y: auto !important;
                 padding-right: 4px !important;
             }
 
-            /* Error cards */
             .aqd-err-card {
                 background: var(--bg-inner) !important;
                 border: 1px solid var(--border) !important;
@@ -1794,7 +1853,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 font-weight: 600 !important;
             }
 
-            /* Timeline */
             .aqd-log-row {
                 display: flex !important;
                 justify-content: space-between !important;
@@ -1836,7 +1894,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 white-space: nowrap !important;
             }
 
-            /* Footer */
             .aqd-footer {
                 display: flex !important;
                 justify-content: space-between !important;
@@ -1862,7 +1919,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 font-size: 12.5px !important;
                 font-weight: 700 !important;
                 cursor: pointer !important;
-                font-family: "Inter", "Segoe UI", Arial, sans-serif !important;
                 border: 1px solid var(--border) !important;
                 background: var(--btn-bg) !important;
                 color: var(--btn-text) !important;
@@ -1891,7 +1947,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 border-color: var(--red) !important;
             }
 
-            /* Inline confirmation & toast */
             .aqd-confirm-box {
                 display: inline-flex !important;
                 align-items: center !important;
@@ -1905,33 +1960,21 @@ tw-passage[tags~="l1"] tw-link:hover {
                 font-weight: 600 !important;
             }
             .aqd-toast {
-                position: sticky !important;
-                bottom: 0 !important;
-                margin: 0 24px 14px 24px !important;
-                padding: 10px 14px !important;
+                position: fixed !important;
+                bottom: 24px !important;
+                left: 50% !important;
+                transform: translateX(-50%) !important;
+                padding: 10px 16px !important;
                 border-radius: 8px !important;
                 background: var(--accent-strong) !important;
                 color: #FFFFFF !important;
                 font-size: 12.5px !important;
                 font-weight: 600 !important;
-                display: flex !important;
-                justify-content: space-between !important;
-                align-items: center !important;
-                gap: 12px !important;
-                z-index: 30 !important;
-                box-shadow: 0 6px 18px rgba(0,0,0,0.25) !important;
-            }
-            .aqd-toast button {
-                background: transparent !important;
-                border: none !important;
-                color: #FFFFFF !important;
-                cursor: pointer !important;
-                font-weight: 800 !important;
-                font-size: 14px !important;
-                padding: 0 4px !important;
+                z-index: 2147483647 !important;
+                box-shadow: 0 8px 24px rgba(0,0,0,0.35) !important;
             }
 
-            /* Copy report modal inside dashboard */
+            /* Встроенное окно отчёта (вместо alert) */
             .aqd-copy-modal {
                 position: fixed !important;
                 inset: 0 !important;
@@ -1940,20 +1983,24 @@ tw-passage[tags~="l1"] tw-link:hover {
                 display: none !important;
                 align-items: center !important;
                 justify-content: center !important;
-                padding: 20px !important;
+                padding: 16px !important;
             }
             .aqd-copy-modal.aqd-open { display: flex !important; }
             .aqd-copy-dialog {
                 width: 100% !important;
-                max-width: 640px !important;
+                max-width: 660px !important;
+                max-height: 86vh !important;
+                display: flex !important;
+                flex-direction: column !important;
                 background: var(--bg-panel) !important;
                 border: 1px solid var(--border) !important;
                 border-radius: 12px !important;
                 box-shadow: var(--shadow-panel) !important;
-                padding: 18px !important;
+                padding: 16px 18px !important;
                 color: var(--text-main) !important;
             }
             .aqd-copy-dialog-title {
+                flex-shrink: 0 !important;
                 font-size: 15px !important;
                 font-weight: 800 !important;
                 margin-bottom: 10px !important;
@@ -1962,9 +2009,12 @@ tw-passage[tags~="l1"] tw-link:hover {
                 align-items: center !important;
             }
             .aqd-copy-text {
+                flex: 1 1 auto !important;
                 width: 100% !important;
-                height: 260px !important;
-                resize: vertical !important;
+                min-height: 180px !important;
+                max-height: 52vh !important;
+                overflow-y: auto !important;
+                resize: none !important;
                 background: var(--bg-inner) !important;
                 color: var(--text-main) !important;
                 border: 1px solid var(--border) !important;
@@ -1975,11 +2025,14 @@ tw-passage[tags~="l1"] tw-link:hover {
                 line-height: 1.45 !important;
                 margin-bottom: 12px !important;
                 outline: none !important;
+                white-space: pre !important;
             }
             .aqd-copy-dialog-actions {
+                flex-shrink: 0 !important;
                 display: flex !important;
                 justify-content: flex-end !important;
                 gap: 8px !important;
+                flex-wrap: wrap !important;
             }
 
             @media (max-width: 760px) {
@@ -1988,7 +2041,6 @@ tw-passage[tags~="l1"] tw-link:hover {
                 .aqd-header { padding: 14px 16px !important; }
                 .aqd-body { padding: 14px 16px 18px !important; }
                 .aqd-title { font-size: 17px !important; }
-                .aqd-theme-txt { display: none !important; }
             }
         `;
         document.head.appendChild(style);
@@ -2030,60 +2082,83 @@ tw-passage[tags~="l1"] tw-link:hover {
                 <div class="aqd-body">
                     <div id="aqd-content"></div>
                 </div>
-            </div>
-            <div class="aqd-copy-modal" id="aqd-copy-modal">
-                <div class="aqd-copy-dialog">
-                    <div class="aqd-copy-dialog-title">
-                        <span>Отчёт по диагностике</span>
-                        <button class="aqd-icon-btn" id="aqd-copy-modal-x" title="Закрыть">${ICONS.close}</button>
-                    </div>
-                    <textarea class="aqd-copy-text" id="aqd-copy-textarea" readonly></textarea>
-                    <div class="aqd-copy-dialog-actions">
-                        <button class="aqd-btn aqd-btn-primary" id="aqd-copy-modal-select">Выделить всё</button>
-                        <button class="aqd-btn" id="aqd-copy-modal-close">Закрыть</button>
-                    </div>
-                </div>
             </div>`;
         document.body.appendChild(overlay);
+
+        // Отдельное встроенное окно для отчёта (вне overlay, чтобы всегда быть поверх)
+        const copyModal = document.createElement('div');
+        copyModal.id = 'aqd-copy-modal';
+        copyModal.className = 'aqd-copy-modal';
+        copyModal.innerHTML = `
+            <div class="aqd-copy-dialog">
+                <div class="aqd-copy-dialog-title">
+                    <span>Полный отчёт по диагностике</span>
+                    <button class="aqd-icon-btn" id="aqd-copy-modal-x" title="Закрыть">${ICONS.close}</button>
+                </div>
+                <textarea class="aqd-copy-text" id="aqd-copy-textarea" readonly spellcheck="false"></textarea>
+                <div class="aqd-copy-dialog-actions">
+                    <button class="aqd-btn aqd-btn-primary" id="aqd-report-download">${ICONS.download} Скачать .txt</button>
+                    <button class="aqd-btn" id="aqd-report-copy-inside">Скопировать текст</button>
+                    <button class="aqd-btn" id="aqd-copy-modal-close">Закрыть</button>
+                </div>
+            </div>`;
+        document.body.appendChild(copyModal);
+
         document.getElementById('aqd-close').onclick = closeDashboard;
         document.getElementById('aqd-theme-btn').onclick = toggleTheme;
 
-        // Copy modal handlers
-        const copyModal = document.getElementById('aqd-copy-modal');
-        const copyClose = () => { copyModal.classList.remove('aqd-open'); };
-        document.getElementById('aqd-copy-modal-x').onclick = copyClose;
-        document.getElementById('aqd-copy-modal-close').onclick = copyClose;
-        document.getElementById('aqd-copy-modal-select').onclick = () => {
+        const closeCopyModal = () => copyModal.classList.remove('aqd-open');
+        document.getElementById('aqd-copy-modal-x').onclick = closeCopyModal;
+        document.getElementById('aqd-copy-modal-close').onclick = closeCopyModal;
+        copyModal.onclick = (e) => { if (e.target === copyModal) closeCopyModal(); };
+
+        document.getElementById('aqd-report-download').onclick = () => {
             const ta = document.getElementById('aqd-copy-textarea');
+            const text = ta ? ta.value : '';
+            const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'protokol_diagnostiki.txt';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+            }, 200);
+        };
+
+        document.getElementById('aqd-report-copy-inside').onclick = () => {
+            const ta = document.getElementById('aqd-copy-textarea');
+            if (!ta) return;
             ta.focus();
             ta.select();
+            let ok = false;
+            try { ok = document.execCommand('copy'); } catch (e) {}
+            if (ok) showToast('Текст скопирован в буфер обмена');
         };
-        copyModal.onclick = (e) => { if (e.target === copyModal) copyClose(); };
 
         applyTheme(getTheme());
     }
 
     function showToast(message) {
-        const panel = document.querySelector('.aqd-panel');
-        if (!panel) return;
-        let toast = document.getElementById('aqd-toast');
-        if (toast) toast.remove();
-        toast = document.createElement('div');
+        const old = document.getElementById('aqd-toast');
+        if (old) old.remove();
+        const toast = document.createElement('div');
         toast.id = 'aqd-toast';
         toast.className = 'aqd-toast';
-        toast.innerHTML = `<span>${escapeHtml(message)}</span><button type="button" title="Скрыть">✕</button>`;
-        panel.appendChild(toast);
-        toast.querySelector('button').onclick = () => toast.remove();
-        setTimeout(() => { if (toast && toast.parentNode) toast.remove(); }, 3500);
+        toast.textContent = message;
+        document.body.appendChild(toast);
+        setTimeout(() => { if (toast && toast.parentNode) toast.remove(); }, 2600);
     }
 
-    function openCopyFallback(reportText) {
+    function openCopyReportModal(reportText) {
         const modal = document.getElementById('aqd-copy-modal');
         const ta = document.getElementById('aqd-copy-textarea');
         if (!modal || !ta) return;
         ta.value = reportText;
         modal.classList.add('aqd-open');
-        setTimeout(() => { ta.focus(); ta.select(); }, 50);
+        setTimeout(() => { ta.focus(); ta.scrollTop = 0; }, 50);
     }
 
     function openDashboard() {
@@ -2122,6 +2197,38 @@ tw-passage[tags~="l1"] tw-link:hover {
             .replace(/"/g, '&quot;');
     }
 
+    function buildReportText(totalTime, accuracy, uniqueDone, qEntries) {
+        const lines = [
+            'ПРОТОКОЛ ДИАГНОСТИКИ: Основы программирования',
+            'Дата: ' + new Date().toLocaleString('ru-RU'),
+            'Время: ' + formatDuration(totalTime),
+            'Точность: ' + accuracy + '%',
+            'Верно: ' + (stats.correct || 0),
+            'Ошибок: ' + (stats.wrong || 0),
+            'Вопросов пройдено: ' + uniqueDone + '/' + TOTAL_QUESTIONS,
+            '',
+            'Частые ошибки по вопросам:'
+        ];
+        if (qEntries.length === 0) {
+            lines.push(' - нет');
+        } else {
+            qEntries.forEach(([qKey, q]) => {
+                lines.push(` * ${q.title || qKey} — ошибок: ${q.wrong}`);
+                if (q.questionText) lines.push(`   Вопрос: ${q.questionText}`);
+                Object.entries(q.wrongByAnswer || {}).forEach(([ans, cnt]) => {
+                    lines.push(`   Неверно: ${ans} (${cnt} раз)`);
+                });
+                if (q.correctAnswers && q.correctAnswers.length) {
+                    lines.push(`   Верно: ${q.correctAnswers.join(' или ')}`);
+                }
+                if (q.recommendation) {
+                    lines.push(`   Пояснение: ${q.recommendation}`);
+                }
+            });
+        }
+        return lines.join('\n');
+    }
+
     function updateDashboardUI() {
         const el = document.getElementById('aqd-content');
         if (!el) return;
@@ -2146,7 +2253,6 @@ tw-passage[tags~="l1"] tw-link:hover {
         const progress = Math.round((uniqueDone / TOTAL_QUESTIONS) * 100);
         const accClass = totalAnswers === 0 ? '' : (accuracy >= 80 ? 'green' : (accuracy >= 50 ? 'amber' : 'red'));
 
-        // --- Ошибки по вопросам ---
         const qStats = (stats.analytics && stats.analytics.byQuestion) ? stats.analytics.byQuestion : {};
         const qEntries = Object.entries(qStats).filter(([, v]) => v && v.wrong > 0).sort((a, b) => b[1].wrong - a[1].wrong);
 
@@ -2159,7 +2265,7 @@ tw-passage[tags~="l1"] tw-link:hover {
                 const pct = Math.round(((q.wrong || 0) / maxWrong) * 100);
                 const wrongList = Object.entries(q.wrongByAnswer || {}).sort((a, b) => b[1] - a[1]);
                 const wrongHtml = wrongList.map(([ans, cnt]) =>
-                    `<div class="aqd-err-wrong">✕ Неверно: <code>${escapeHtml(ans)}</code> <span style="opacity:.8">(${cnt}×)</span></div>`
+                    `<div class="aqd-err-wrong">✕ Неверно: <code>${escapeHtml(ans)}</code> <span style="opacity:.85">(${cnt}×)</span></div>`
                 ).join('');
                 const correctHtml = (q.correctAnswers && q.correctAnswers.length)
                     ? `<div class="aqd-err-correct">✓ Верно: ${q.correctAnswers.map(c => `<code>${escapeHtml(c)}</code>`).join(' или ')}</div>`
@@ -2187,7 +2293,6 @@ tw-passage[tags~="l1"] tw-link:hover {
             }).join('') + '</div>';
         }
 
-        // --- Журнал переходов ---
         const recent = (stats.passages || []).slice(-30).reverse();
         let timelineHtml = '';
         if (recent.length === 0) {
@@ -2262,10 +2367,18 @@ tw-passage[tags~="l1"] tw-link:hover {
                     Сессий: ${stats.sessions || 1} · Попыток: ${stats.questionAttempts || 0} · Заходов: ${stats.runs || 1}
                 </div>
                 <div class="aqd-actions" id="aqd-footer-actions">
-                    <button class="aqd-btn" id="aqd-copy">${ICONS.download} Скопировать отчёт</button>
+                    <button class="aqd-btn aqd-btn-primary" id="aqd-report">${ICONS.file} Открыть отчёт</button>
                     <button class="aqd-btn aqd-btn-danger" id="aqd-reset">Сбросить статистику</button>
                 </div>
             </div>`;
+
+        const reportBtn = document.getElementById('aqd-report');
+        if (reportBtn) {
+            reportBtn.onclick = () => {
+                const report = buildReportText(totalTime, accuracy, uniqueDone, qEntries);
+                openCopyReportModal(report);
+            };
+        }
 
         const resetBtn = document.getElementById('aqd-reset');
         if (resetBtn) {
@@ -2282,72 +2395,9 @@ tw-passage[tags~="l1"] tw-link:hover {
                 document.getElementById('aqd-reset-no').onclick = () => updateDashboardUI();
                 document.getElementById('aqd-reset-yes').onclick = () => {
                     safeRemove(STORAGE_KEY);
-                    safeSessionSet('prog_aqd_auto_opened_v4', '');
+                    safeSessionSet('prog_aqd_auto_opened_v5', '');
                     location.reload();
                 };
-            };
-        }
-
-        const copyBtn = document.getElementById('aqd-copy');
-        if (copyBtn) {
-            copyBtn.onclick = () => {
-                const lines = [
-                    'ПРОТОКОЛ ДИАГНОСТИКИ: Основы программирования',
-                    'Дата: ' + new Date().toLocaleString('ru-RU'),
-                    'Время: ' + formatDuration(totalTime),
-                    'Точность: ' + accuracy + '%',
-                    'Верно: ' + (stats.correct || 0),
-                    'Ошибок: ' + (stats.wrong || 0),
-                    'Вопросов пройдено: ' + uniqueDone + '/' + TOTAL_QUESTIONS,
-                    '',
-                    'Частые ошибки по вопросам:'
-                ];
-                if (qEntries.length === 0) {
-                    lines.push(' - нет');
-                } else {
-                    qEntries.forEach(([qKey, q]) => {
-                        lines.push(` * ${q.title || qKey} — ошибок: ${q.wrong}`);
-                        if (q.questionText) lines.push(`   Вопрос: ${q.questionText}`);
-                        Object.entries(q.wrongByAnswer || {}).forEach(([ans, cnt]) => {
-                            lines.push(`   Неверно: ${ans} (${cnt} раз)`);
-                        });
-                        if (q.correctAnswers && q.correctAnswers.length) {
-                            lines.push(`   Верно: ${q.correctAnswers.join(' или ')}`);
-                        }
-                        if (q.recommendation) {
-                            lines.push(`   Пояснение: ${q.recommendation}`);
-                        }
-                    });
-                }
-                const report = lines.join('\n');
-
-                const fallbackCopy = () => {
-                    try {
-                        const ta = document.createElement('textarea');
-                        ta.value = report;
-                        ta.style.position = 'fixed';
-                        ta.style.left = '-9999px';
-                        document.body.appendChild(ta);
-                        ta.select();
-                        const ok = document.execCommand('copy');
-                        document.body.removeChild(ta);
-                        if (ok) {
-                            showToast('Отчёт скопирован в буфер обмена');
-                        } else {
-                            openCopyFallback(report);
-                        }
-                    } catch (e) {
-                        openCopyFallback(report);
-                    }
-                };
-
-                if (navigator.clipboard && navigator.clipboard.writeText) {
-                    navigator.clipboard.writeText(report)
-                        .then(() => showToast('Отчёт скопирован в буфер обмена'))
-                        .catch(() => fallbackCopy());
-                } else {
-                    fallbackCopy();
-                }
             };
         }
     }
@@ -2364,24 +2414,51 @@ tw-passage[tags~="l1"] tw-link:hover {
         // Перехват кликов по ссылкам Twine ДО перехода
         document.addEventListener('click', function(e) {
             const target = e.target;
-            const link = target && target.closest ? target.closest('tw-link, tw-link.visited, a') : null;
+            if (!target || !target.closest) return;
+            if (target.closest('#aqd-overlay') || target.closest('#aqd-fab') || target.closest('#aqd-copy-modal')) return;
+
+            // Клик по Undo в сайдбаре
+            const sidebarIcon = target.closest('tw-sidebar tw-icon');
+            if (sidebarIcon) {
+                const alt = sidebarIcon.getAttribute('alt') || '';
+                if (alt === 'Undo') {
+                    pendingNav = { undo: true, ts: Date.now() };
+                }
+                return;
+            }
+
+            const link = target.closest('tw-link, tw-link.visited, a');
             if (!link) return;
-            if (link.closest('#aqd-overlay') || link.closest('#aqd-fab')) return;
-            const orig = link.getAttribute('data-aqd-orig-text');
-            const label = (orig !== null ? orig : (link.textContent || '')).trim();
+
             const curInfo = resolveCurrentPassage();
             const curName = curInfo ? curInfo.name : currentPassageName;
-            const qPass = (curInfo && curInfo.isQuestion) ? curName : lastQuestionPassage;
-            pendingClick = {
-                label: label,
-                passage: curName,
-                questionPassage: qPass
+            const orig = link.getAttribute('data-aqd-orig-text');
+            const clickedLabel = (orig !== null ? orig : (link.textContent || '')).trim();
+            const curSrc = passageMap[curName];
+
+            let targetName = '';
+            if (curSrc && curSrc.links && curSrc.links.length) {
+                const normClicked = normalizeText(clickedLabel);
+                const hit = curSrc.links.find(l => normalizeText(l.label) === normClicked);
+                if (hit) targetName = hit.target;
+            }
+
+            pendingNav = {
+                target: targetName,
+                source: curName,
+                label: clickedLabel,
+                questionPassage: (curInfo && curInfo.isQuestion) ? curName : lastQuestionPassage,
+                ts: Date.now()
             };
         }, true);
 
-        // Закрытие по Esc
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Escape') {
+                const copyModal = document.getElementById('aqd-copy-modal');
+                if (copyModal && copyModal.classList.contains('aqd-open')) {
+                    copyModal.classList.remove('aqd-open');
+                    return;
+                }
                 const overlay = document.getElementById('aqd-overlay');
                 if (overlay && overlay.classList.contains('aqd-open')) {
                     closeDashboard();
@@ -2389,7 +2466,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         });
 
-        const observer = new MutationObserver(() => scheduleRecord(130));
+        const observer = new MutationObserver(() => scheduleRecord(120));
         observer.observe(document.body, {
             childList: true,
             subtree: true,
