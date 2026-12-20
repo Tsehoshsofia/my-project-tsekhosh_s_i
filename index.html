@@ -709,17 +709,17 @@ tw-passage[tags~="l1"] tw-link:hover {
 (function() {
     'use strict';
 
-    if (window.__aqdLoadedV7) return;
-    window.__aqdLoadedV7 = true;
+    if (window.__aqdLoadedV8) return;
+    window.__aqdLoadedV8 = true;
 
-    const STORAGE_KEY = 'prog_quest_telemetry_v7';
-    const THEME_KEY = 'prog_aqd_theme_v7';
+    const STORAGE_KEY = 'prog_quest_telemetry_v8';
+    const THEME_KEY = 'prog_aqd_theme_v8';
 
     ['prog_quest_telemetry_v1','prog_quest_telemetry_v2','prog_quest_telemetry_v3',
-     'prog_quest_telemetry_v4','prog_quest_telemetry_v5','prog_quest_telemetry_v6']
+     'prog_quest_telemetry_v4','prog_quest_telemetry_v5','prog_quest_telemetry_v6','prog_quest_telemetry_v7']
         .forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
 
-    let TOTAL_QUESTIONS = 16;
+    let TOTAL_QUESTIONS = 17;
 
     const defaultAnalytics = () => ({ byErrorPassage: {}, byQuestion: {} });
 
@@ -754,6 +754,7 @@ tw-passage[tags~="l1"] tw-link:hover {
     let pendingNav = null;
     let isResetting = false;
     let isInitialRecord = true;
+    let wasOnStartAfterRun = false;
 
     function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
     function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
@@ -779,7 +780,7 @@ tw-passage[tags~="l1"] tw-link:hover {
             }
         }
         stats.sessions = (stats.sessions || 0) + 1;
-        if (!stats.runs) stats.runs = 1;
+        if (!stats.runs || stats.runs < 1) stats.runs = 1;
         saveStats();
     }
 
@@ -788,60 +789,63 @@ tw-passage[tags~="l1"] tw-link:hover {
         safeSet(STORAGE_KEY, JSON.stringify(stats));
     }
 
-    function resetCurrentRun() {
-        stats.totalTimeSeconds = 0;
-        stats.correct = 0;
-        stats.wrong = 0;
-        stats.questionAttempts = 0;
-        stats.uniqueQuestions = [];
-        stats.passages = [];
-        stats.errors = [];
-        stats.completed = false;
-        stats.analytics = defaultAnalytics();
-        stats.runs = (stats.runs || 1) + 1;
-        currentPassageName = null;
-        lastQuestionPassage = null;
-        currentStart = null;
-        isPaused = false;
-    }
-
-    function archiveAndStartNewRun() {
-        const hasProgress = (stats.correct || 0) > 0 ||
-                            (stats.wrong || 0) > 0 ||
-                            (stats.questionAttempts || 0) > 0 ||
-                            (stats.errors || []).length > 0 ||
-                            (stats.uniqueQuestions || []).length > 0;
-
-        if (hasProgress) {
-            stats.history.unshift({
-                date: new Date().toLocaleString('ru-RU'),
-                time: Math.round(stats.totalTimeSeconds || 0),
-                correct: stats.correct || 0,
-                wrong: stats.wrong || 0,
-                questions: Math.min((stats.uniqueQuestions || []).length, TOTAL_QUESTIONS)
-            });
-            if (stats.history.length > 10) stats.history = stats.history.slice(0, 10);
+    // ---------- Robust Harlowe macro stripper (nested parens & quotes) ----------
+    function stripHarloweMacros(text) {
+        let out = '';
+        let i = 0;
+        const n = text.length;
+        while (i < n) {
+            if (text[i] === '(') {
+                let j = i + 1;
+                while (j < n && /[a-zA-Z-]/.test(text[j])) j++;
+                if (j > i + 1 && text[j] === ':') {
+                    let depth = 1;
+                    let inQuote = false;
+                    let quoteChar = '';
+                    i = j + 1;
+                    while (i < n && depth > 0) {
+                        const ch = text[i];
+                        if (inQuote) {
+                            if (ch === '\\' && i + 1 < n) {
+                                i += 2;
+                                continue;
+                            }
+                            if (ch === quoteChar) inQuote = false;
+                        } else {
+                            if (ch === '"' || ch === "'") {
+                                inQuote = true;
+                                quoteChar = ch;
+                            } else if (ch === '(') {
+                                depth++;
+                            } else if (ch === ')') {
+                                depth--;
+                            }
+                        }
+                        i++;
+                    }
+                    out += ' ';
+                    continue;
+                }
+            }
+            out += text[i];
+            i++;
         }
-        resetCurrentRun();
+        return out;
     }
 
-    // ---------- Text & link parsing ----------
     function normalizeText(t) {
-        return (t || '')
-            .replace(/<video[\s\S]*?<\/video>/gi, ' ')
-            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-            .replace(/<[^>]+>/g, ' ')
-            .replace(/\(set:[\s\S]*?\)/gi, ' ')
-            .replace(/\(link-goto:\s*"(?:[^"\\]|\\.)*"\s*,\s*"(?:[^"\\]|\\.)*"\s*\)/gi, ' ')
-            .replace(/\(link-goto:[\s\S]*?\)/gi, ' ')
-            .replace(/\([a-z]+:[\s\S]*?\)/gi, ' ')
-            .replace(/\[\[[^\]]*?->\s*([^\]]+)\]\]/g, ' ')
-            .replace(/\[\[([^\]|]+?)\|([^\]]+)\]\]/g, ' ')
-            .replace(/\[\[([^\]]+)\]\]/g, ' ')
-            .replace(/&nbsp;/gi, ' ')
-            .replace(/\s+/g, ' ')
-            .trim();
+        let s = t || '';
+        s = s.replace(/<video[\s\S]*?<\/video>/gi, ' ');
+        s = s.replace(/<script[\s\S]*?<\/script>/gi, ' ');
+        s = s.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+        s = s.replace(/<[^>]+>/g, ' ');
+        s = stripHarloweMacros(s);
+        s = s.replace(/\[\[[^\]]*?->\s*([^\]]+)\]\]/g, ' ');
+        s = s.replace(/\[\[([^\]|]+?)\|([^\]]+)\]\]/g, ' ');
+        s = s.replace(/\[\[([^\]]+)\]\]/g, ' ');
+        s = s.replace(/&nbsp;/gi, ' ');
+        s = s.replace(/\s+/g, ' ').trim();
+        return s;
     }
 
     function cleanPassageTitle(name) {
@@ -861,7 +865,10 @@ tw-passage[tags~="l1"] tw-link:hover {
         }
         const re2 = /\(link-goto:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)/g;
         while ((m = re2.exec(raw)) !== null) {
-            links.push({ label: m[1].replace(/<[^>]+>/g, '').trim(), target: m[2].trim() });
+            links.push({
+                label: m[1].replace(/<[^>]+>/g, '').trim(),
+                target: m[2].trim()
+            });
         }
         return links;
     }
@@ -880,6 +887,14 @@ tw-passage[tags~="l1"] tw-link:hover {
             if (tags.includes('l2')) qCount++;
         });
         if (qCount > 0) TOTAL_QUESTIONS = qCount;
+    }
+
+    function getActivePassageEl() {
+        const nodes = document.querySelectorAll('tw-passage');
+        for (let i = nodes.length - 1; i >= 0; i--) {
+            if (!nodes[i].classList.contains('transition-out')) return nodes[i];
+        }
+        return nodes[nodes.length - 1] || null;
     }
 
     function getDomPureText(root) {
@@ -907,16 +922,20 @@ tw-passage[tags~="l1"] tw-link:hover {
         const labels = [];
         if (!el) return labels;
         el.querySelectorAll('tw-link, a').forEach(a => {
-            if (a.closest('#aqd-overlay') || a.closest('#aqd-fab')) return;
+            if (a.closest('#aqd-overlay') || a.closest('#aqd-fab') || a.closest('#aqd-copy-modal')) return;
             const orig = a.getAttribute('data-aqd-orig-text');
-            const txt = (orig !== null ? orig : (a.textContent || '')).trim();
-            if (txt) labels.push(normalizeText(txt));
+            const raw = (orig !== null ? orig : (a.textContent || '')).trim();
+            if (raw) {
+                labels.push(raw);
+                const norm = normalizeText(raw);
+                if (norm && norm !== raw) labels.push(norm);
+            }
         });
         return labels;
     }
 
     function resolveCurrentPassage() {
-        const passageEl = document.querySelector('tw-passage');
+        const passageEl = getActivePassageEl();
         const storyEl = document.querySelector('tw-story');
         const el = passageEl || storyEl;
         if (!el) return null;
@@ -938,11 +957,13 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         if (pendingNav && pendingNav.ts && (Date.now() - pendingNav.ts < 6000)) {
             if (pendingNav.undo) {
-                // ищем по DOM
-            } else if (signature !== lastDomSignature) {
-                if (pendingNav.target) name = pendingNav.target;
+                if (signature === lastDomSignature) return null;
             } else {
-                return null;
+                if (signature !== lastDomSignature) {
+                    if (pendingNav.target) name = pendingNav.target;
+                } else {
+                    return null;
+                }
             }
         }
 
@@ -956,14 +977,22 @@ tw-passage[tags~="l1"] tw-link:hover {
 
         if (!name && passageEl) name = passageEl.getAttribute('name') || '';
 
-        if (!name && (tagsFromDom.includes('l4') || !!el.querySelector('.error-word') || /^Не\s*верно\b/i.test(domText))) {
-            const candidates = Object.values(passageMap).filter(p => p.tags.includes('l4') && p.links && p.links.length);
-            for (const c of candidates) {
-                const hit = c.links.some(l => domLinkLabels.includes(normalizeText(l.label)));
-                if (hit) {
-                    name = c.name;
-                    break;
-                }
+        const isErrorDom = tagsFromDom.includes('l4') || !!el.querySelector('.error-word') || /^Не\s*верно\b/i.test(domText);
+        if (!name && isErrorDom) {
+            let code = '';
+            for (const lbl of domLinkLabels) {
+                const m = lbl.match(/Пояснение\s+не\s*верного\s+ответа\s+([0-9A-Za-zА-Яа-яЁё\-]+)/i);
+                if (m) { code = m[1].trim(); break; }
+            }
+            if (code) {
+                const candidates = Object.values(passageMap).filter(p => p.tags.includes('l4'));
+                const match = candidates.find(p =>
+                    p.links && p.links.some(l => {
+                        const lm = l.label.match(/Пояснение\s+не\s*верного\s+ответа\s+([0-9A-Za-zА-Яа-яЁё\-]+)/i);
+                        return lm && lm[1].trim().toLowerCase() === code.toLowerCase();
+                    })
+                );
+                if (match) name = match.name;
             }
         }
 
@@ -995,7 +1024,8 @@ tw-passage[tags~="l1"] tw-link:hover {
                 if (p.links && p.links.length && domLinkLabels.length) {
                     let overlap = 0;
                     p.links.forEach(pl => {
-                        if (domLinkLabels.includes(normalizeText(pl.label))) overlap++;
+                        const nl = normalizeText(pl.label);
+                        if (domLinkLabels.some(dl => normalizeText(dl) === nl)) overlap++;
                     });
                     score += overlap * 1200;
                 }
@@ -1169,7 +1199,7 @@ tw-passage[tags~="l1"] tw-link:hover {
         const links = document.querySelectorAll('tw-link, tw-link.visited');
         for (let i = 0; i < links.length; i++) {
             const link = links[i];
-            if (link.closest('#aqd-overlay') || link.closest('#aqd-fab')) continue;
+            if (link.closest('#aqd-overlay') || link.closest('#aqd-fab') || link.closest('#aqd-copy-modal')) continue;
             if (link.getAttribute('data-aqd-orig-text') === null) {
                 link.setAttribute('data-aqd-orig-text', (link.textContent || '').trim());
             }
@@ -1232,29 +1262,50 @@ tw-passage[tags~="l1"] tw-link:hover {
         const navCtx = pendingNav;
         pendingNav = null;
 
-        // Возврат на стартовый экран "Пользователь" из игры -> сбрасываем текущую попытку
+        updateFabPosition(info.isStart);
+
+        // Возврат на стартовый экран "Пользователь" — НЕ стираем накопленную статистику!
         if (info.isStart && !isInitialRecord && prevPassage && prevPassage !== info.name) {
-            closeCurrentPassage();
-            archiveAndStartNewRun();
-            saveStats();
-            currentPassageName = null;
+            wasOnStartAfterRun = true;
         }
 
-        // Уход со стартового экрана в новую попытку (если на старте остался старый прогресс)
+        // Уход со стартового экрана в новую попытку
         if (lastWasStart && !info.isStart) {
-            const hasLeftover = (stats.questionAttempts || 0) > 0 || (stats.correct || 0) > 0 || (stats.wrong || 0) > 0;
-            if (stats.completed || hasLeftover) {
-                archiveAndStartNewRun();
-                saveStats();
+            if (wasOnStartAfterRun) {
+                stats.runs = (stats.runs || 1) + 1;
+                wasOnStartAfterRun = false;
             }
+        }
+
+        // Останавливаем таймер на стартовом экране, чтобы не считать время чтения приветствия
+        if (info.isStart) {
+            closeCurrentPassage();
+            currentPassageName = info.name;
+            lastDomSignature = info.signature;
+            lastWasStart = true;
+            lastQuestionPassage = null;
+            currentStart = null;
+
+            stats.passages.push({
+                name: info.name,
+                displayName: cleanPassageTitle(info.name),
+                tags: info.tags,
+                timestamp: Date.now(),
+                duration: 0,
+                status: 'info'
+            });
+            if (stats.passages.length > 300) stats.passages = stats.passages.slice(-300);
+
+            isInitialRecord = false;
+            saveStats();
+            refreshIfOpen();
+            return;
         }
 
         closeCurrentPassage();
         currentPassageName = info.name;
         lastDomSignature = info.signature;
-        lastWasStart = info.isStart;
-
-        if (info.isStart) lastQuestionPassage = null;
+        lastWasStart = false;
 
         if (info.isQuestion) {
             lastQuestionPassage = info.name;
@@ -1306,17 +1357,20 @@ tw-passage[tags~="l1"] tw-link:hover {
                     info.isQuestion ? 'question' :
                     info.isExplanation ? 'explain' : 'info'
         });
-        if (stats.passages.length > 250) stats.passages = stats.passages.slice(-250);
+        if (stats.passages.length > 300) stats.passages = stats.passages.slice(-300);
 
-        if (!info.isFinal) currentStart = Date.now();
-        else currentStart = null;
+        if (!info.isFinal) {
+            currentStart = Date.now();
+        } else {
+            currentStart = null;
+        }
 
         isInitialRecord = false;
         saveStats();
         refreshIfOpen();
 
-        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v7')) {
-            safeSessionSet('prog_aqd_auto_opened_v7', '1');
+        if (info.isFinal && !safeSessionGet('prog_aqd_auto_opened_v8')) {
+            safeSessionSet('prog_aqd_auto_opened_v8', '1');
             setTimeout(openDashboard, 450);
         }
     }
@@ -2149,7 +2203,13 @@ tw-passage[tags~="l1"] tw-link:hover {
             return;
         }
         const o = document.getElementById('aqd-overlay');
-        if (o) { o.classList.remove('aqd-open'); resumeTimer(); }
+        if (o) {
+            o.classList.remove('aqd-open');
+            if (currentPassageName && currentPassageName !== 'Пользователь' && !stats.completed) {
+                if (!currentStart) currentStart = Date.now();
+                resumeTimer();
+            }
+        }
     }
 
     function refreshIfOpen() {
@@ -2197,13 +2257,11 @@ tw-passage[tags~="l1"] tw-link:hover {
         const keysToRemove = [
             'prog_quest_telemetry_v1','prog_quest_telemetry_v2','prog_quest_telemetry_v3',
             'prog_quest_telemetry_v4','prog_quest_telemetry_v5','prog_quest_telemetry_v6',
-            'prog_quest_telemetry_v7'
+            'prog_quest_telemetry_v7','prog_quest_telemetry_v8'
         ];
         keysToRemove.forEach(k => safeRemove(k));
 
-        try {
-            safeSessionSet('prog_aqd_auto_opened_v7', '');
-        } catch (e) {}
+        try { safeSessionSet('prog_aqd_auto_opened_v8', ''); } catch (e) {}
 
         stats = defaultStats();
         currentPassageName = null;
@@ -2213,13 +2271,12 @@ tw-passage[tags~="l1"] tw-link:hover {
         lastWasStart = false;
         lastDomSignature = '';
         pendingNav = null;
+        wasOnStartAfterRun = false;
 
         updateDashboardUI();
 
         setTimeout(() => {
-            try {
-                location.reload();
-            } catch (e) {
+            try { location.reload(); } catch (e) {
                 try { location.href = location.href.split('#')[0]; } catch (e2) {}
             }
         }, 60);
